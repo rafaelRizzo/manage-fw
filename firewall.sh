@@ -1,0 +1,517 @@
+#!/bin/bash
+# firewall.sh — nftables + Fail2Ban with IP access control (whitelist)
+# Usage: sudo bash firewall.sh [OPTIONS]
+#
+# SECURITY MODEL
+#   - SSH (--ssh): always open to everyone (prevents lockout)
+#   - App ports (--tcp, --udp, --udp-range, --tcp-range): whitelist IPs only
+#   - --local-tcp: 127.0.0.1 only
+#   - Docker: preserved (add table, no global flush; FORWARD: accept)
+#   - Empty whitelist = app ports blocked for everyone until manage-fw add <IP>
+#
+# EXAMPLES
+#   # Asterisk PJSIP + RTP + AMI + Fail2Ban
+#   sudo bash firewall.sh \
+#     --tcp 5060 --udp 5060 \
+#     --udp-range 10000-20000 \
+#     --local-tcp 5038 \
+#     --extra-ssh 21122 \
+#     --fail2ban \
+#     --jail-name asterisk \
+#     --jail-ports 5060 \
+#     --jail-logpath /var/log/asterisk/messages \
+#     --jail-filter /etc/fail2ban/filter.d/asterisk.conf
+#
+#   # Simple web server
+#   sudo bash firewall.sh --tcp 80,443
+#
+set -euo pipefail
+
+# ── Colors ────────────────────────────────────────────────────────────────────
+readonly GREEN='\033[0;32m'
+readonly YELLOW='\033[1;33m'
+readonly CYAN='\033[0;36m'
+readonly RED='\033[0;31m'
+readonly BOLD='\033[1m'
+readonly NC='\033[0m'
+
+# ── Defaults ──────────────────────────────────────────────────────────────────
+LOG_FILE="/var/log/sofon-firewall.log"
+SSH_PORT=22
+EXTRA_SSH_PORT=""
+TCP_PORTS=()
+UDP_PORTS=()
+TCP_RANGES=()
+UDP_RANGES=()
+LOCAL_TCP_PORTS=()
+
+ENABLE_FAIL2BAN=false
+JAIL_NAME="app"
+JAIL_PORTS=""
+JAIL_LOGPATH=""
+JAIL_FILTER_FILE=""
+JAIL_MAXRETRY=3
+JAIL_FINDTIME=300
+JAIL_BANTIME=86400
+
+# ── Help ──────────────────────────────────────────────────────────────────────
+usage() {
+cat << 'EOF'
+USAGE
+  sudo bash firewall.sh [OPTIONS]
+
+NETWORK
+  --ssh PORT            SSH port (default: 22) — always public, never blocked
+  --extra-ssh PORT      Second SSH port (e.g.: 21122) — also always public
+  --tcp PORTS           TCP port(s) — comma-separated or repeated flag
+                          e.g.: --tcp 80,443  or  --tcp 80 --tcp 443
+                          ACCESS: whitelist IPs only
+  --udp PORTS           UDP port(s) — same format
+                          ACCESS: whitelist IPs only
+  --tcp-range N-M       TCP range (e.g.: --tcp-range 8000-9000)
+                          ACCESS: whitelist IPs only
+  --udp-range N-M       UDP range (e.g.: --udp-range 10000-20000)
+                          ACCESS: whitelist IPs only
+  --local-tcp PORT      TCP port accessible from 127.0.0.1 only (repeatable)
+
+FAIL2BAN  (requires --fail2ban to enable)
+  --fail2ban            Install and configure Fail2Ban
+  --jail-name NAME      Jail name (default: app)
+  --jail-ports PORTS    Protected ports (default: derived from --tcp/--udp)
+  --jail-logpath PATH   Log file to monitor (required with --fail2ban)
+  --jail-filter FILE    Pre-existing filter .conf (or writes a generic filter)
+  --jail-maxretry N     Attempts before ban (default: 3)
+  --jail-findtime N     Detection window in seconds (default: 300)
+  --jail-bantime N      Ban duration in seconds (default: 86400 = 24h)
+
+OTHER
+  --log FILE            Script log file (default: /var/log/sofon-firewall.log)
+  --help                Show this help
+
+ACCESS POLICY
+  INPUT:   DROP by default
+  SSH:     open to everyone (safety — prevents lockout)
+  App:     only IPs added via manage-fw
+  Docker:  tables preserved (add table, no global flush)
+  FORWARD: ACCEPT (Docker requires this)
+  OUTPUT:  ACCEPT
+
+manage-fw  (installed at /usr/local/sbin/manage-fw)
+  manage-fw add <IP>     Allow IP on app ports (nftables + Fail2Ban)
+  manage-fw remove <IP>  Remove IP access
+  manage-fw list         List allowed IPs + banned
+
+  Supports CIDR: manage-fw add 10.0.0.0/24
+  IPv4 only.
+EOF
+    exit 0
+}
+
+# ── Helpers ───────────────────────────────────────────────────────────────────
+log()  { echo -e "${GREEN}[+]${NC} $1" | tee -a "$LOG_FILE"; }
+warn() { echo -e "${YELLOW}[!]${NC} $1" | tee -a "$LOG_FILE"; }
+err()  { echo -e "${RED}[x]${NC} $1" >&2; exit 1; }
+
+[[ $EUID -eq 0 ]] || err "Must run as root: sudo bash $0 $*"
+
+append_ports() {
+    local -n _arr=$1
+    IFS=',' read -ra _parts <<< "$2"
+    for p in "${_parts[@]}"; do _arr+=("$p"); done
+}
+
+nft_set() {
+    local items=("$@")
+    [[ ${#items[@]} -eq 1 ]] && echo "${items[0]}" || (IFS=', '; echo "{ ${items[*]} }")
+}
+
+# ── Parse args ────────────────────────────────────────────────────────────────
+[[ $# -eq 0 ]] && usage
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --help|-h)        usage ;;
+        --log)            LOG_FILE="$2";           shift 2 ;;
+        --ssh)            SSH_PORT="$2";            shift 2 ;;
+        --extra-ssh)      EXTRA_SSH_PORT="$2";      shift 2 ;;
+        --tcp)            append_ports TCP_PORTS "$2"; shift 2 ;;
+        --udp)            append_ports UDP_PORTS "$2"; shift 2 ;;
+        --tcp-range)      TCP_RANGES+=("$2");       shift 2 ;;
+        --udp-range)      UDP_RANGES+=("$2");       shift 2 ;;
+        --local-tcp)      LOCAL_TCP_PORTS+=("$2");  shift 2 ;;
+        --fail2ban)       ENABLE_FAIL2BAN=true;     shift ;;
+        --jail-name)      JAIL_NAME="$2";            shift 2 ;;
+        --jail-ports)     JAIL_PORTS="$2";           shift 2 ;;
+        --jail-logpath)   JAIL_LOGPATH="$2";         shift 2 ;;
+        --jail-filter)    JAIL_FILTER_FILE="$2";     shift 2 ;;
+        --jail-maxretry)  JAIL_MAXRETRY="$2";        shift 2 ;;
+        --jail-findtime)  JAIL_FINDTIME="$2";        shift 2 ;;
+        --jail-bantime)   JAIL_BANTIME="$2";         shift 2 ;;
+        *) err "Unknown argument: $1  (use --help)" ;;
+    esac
+done
+
+[[ "$ENABLE_FAIL2BAN" == true && -z "$JAIL_LOGPATH" ]] && \
+    err "--jail-logpath is required when --fail2ban is active"
+
+touch "$LOG_FILE"
+
+echo -e "${CYAN}════════════════════════════════════════════════════════${NC}"
+echo -e "  ${BOLD}SOFON — Firewall Configuration${NC}"
+echo -e "${CYAN}════════════════════════════════════════════════════════${NC}"
+
+# ── STEP 1: nftables ──────────────────────────────────────────────────────────
+log "Installing nftables"
+
+if command -v ufw &>/dev/null; then
+    ufw disable >> "$LOG_FILE" 2>&1 || true
+    systemctl disable ufw >> "$LOG_FILE" 2>&1 || true
+    log "UFW disabled"
+fi
+
+DEBIAN_FRONTEND=noninteractive apt-get install -y nftables >> "$LOG_FILE" 2>&1 \
+    || err "Failed to install nftables"
+
+mkdir -p /etc/fail2ban
+[[ -f /etc/fail2ban/ip.whitelist ]] || touch /etc/fail2ban/ip.whitelist
+
+# Read existing whitelist to populate the initial set
+INITIAL_ELEMENTS=$(grep -v '^[[:space:]]*#\|^[[:space:]]*$' /etc/fail2ban/ip.whitelist 2>/dev/null \
+    | tr '\n' ',' | sed 's/,$//' | sed 's/,/, /g' || true)
+
+{
+    echo '#!/usr/sbin/nft -f'
+    echo ''
+    echo '# Recreates only our table — preserves Docker tables'
+    echo 'add table inet filter'
+    echo 'flush table inet filter'
+    echo ''
+    echo 'table inet filter {'
+    echo ''
+    # Named set for IP whitelist — flags interval = supports CIDR
+    echo '    set whitelist {'
+    echo '        type ipv4_addr'
+    echo '        flags interval'
+    if [[ -n "$INITIAL_ELEMENTS" ]]; then
+        echo "        elements = { ${INITIAL_ELEMENTS} }"
+    fi
+    echo '    }'
+    echo ''
+    echo '    chain input {'
+    echo '        type filter hook input priority 0; policy drop;'
+    echo ''
+    echo '        iif "lo" accept'
+    echo '        ct state established,related accept'
+    echo '        ip protocol icmp accept'
+    echo '        ip6 nexthdr ipv6-icmp accept'
+    echo ''
+    # SSH: always open (prevents lockout)
+    if [[ -n "$EXTRA_SSH_PORT" ]]; then
+        echo "        tcp dport { ${SSH_PORT}, ${EXTRA_SSH_PORT} } accept"
+    else
+        echo "        tcp dport ${SSH_PORT} accept"
+    fi
+    echo ''
+    # App ports: whitelist only
+    if [[ ${#TCP_PORTS[@]} -gt 0 ]]; then
+        echo "        ip saddr @whitelist tcp dport $(nft_set "${TCP_PORTS[@]}") accept"
+    fi
+    if [[ ${#UDP_PORTS[@]} -gt 0 ]]; then
+        echo "        ip saddr @whitelist udp dport $(nft_set "${UDP_PORTS[@]}") accept"
+    fi
+    for r in "${TCP_RANGES[@]}"; do
+        echo "        ip saddr @whitelist tcp dport ${r} accept"
+    done
+    for r in "${UDP_RANGES[@]}"; do
+        echo "        ip saddr @whitelist udp dport ${r} accept"
+    done
+    # Local ports: 127.0.0.1 only
+    for p in "${LOCAL_TCP_PORTS[@]}"; do
+        echo "        ip saddr 127.0.0.1 tcp dport ${p} accept"
+    done
+    echo '    }'
+    echo ''
+    echo '    chain forward {'
+    echo '        type filter hook forward priority 0; policy accept;'
+    echo '    }'
+    echo ''
+    echo '    chain output {'
+    echo '        type filter hook output priority 0; policy accept;'
+    echo '    }'
+    echo '}'
+} > /etc/nftables.conf
+
+nft -f /etc/nftables.conf >> "$LOG_FILE" 2>&1 || err "Failed to apply nftables rules"
+systemctl enable nftables >> "$LOG_FILE" 2>&1 || true
+log "nftables configured — app ports restricted to whitelist"
+
+# Docker loses MASQUERADE rules when nftables is reloaded
+if systemctl is-active --quiet docker 2>/dev/null; then
+    warn "Docker detected — restarting to restore NAT rules (MASQUERADE)..."
+    systemctl restart docker >> "$LOG_FILE" 2>&1 || warn "Failed to restart Docker"
+    log "Docker restarted — MASQUERADE rules restored"
+fi
+
+# ── STEP 2: Fail2Ban (optional) ───────────────────────────────────────────────
+if [[ "$ENABLE_FAIL2BAN" == true ]]; then
+    log "Configuring Fail2Ban"
+
+    DEBIAN_FRONTEND=noninteractive apt-get install -y fail2ban >> "$LOG_FILE" 2>&1 \
+        || warn "Fail2Ban not installed"
+
+    mkdir -p /etc/fail2ban/filter.d /etc/fail2ban/jail.d
+
+    if [[ -n "$JAIL_FILTER_FILE" ]]; then
+        [[ -f "$JAIL_FILTER_FILE" ]] || err "Filter not found: $JAIL_FILTER_FILE"
+        cp "$JAIL_FILTER_FILE" "/etc/fail2ban/filter.d/${JAIL_NAME}.conf"
+        log "Filter copied from $JAIL_FILTER_FILE"
+    else
+        cat > "/etc/fail2ban/filter.d/${JAIL_NAME}.conf" << 'EOF'
+[Definition]
+failregex = authentication failure.*rhost=<HOST>
+            Failed .* from <HOST>
+            Invalid user .* from <HOST>
+
+ignoreregex =
+EOF
+        warn "Generic filter written — adjust /etc/fail2ban/filter.d/${JAIL_NAME}.conf"
+    fi
+
+    if [[ -z "$JAIL_PORTS" ]]; then
+        ALL_PORTS=("${TCP_PORTS[@]}" "${UDP_PORTS[@]}")
+        [[ ${#ALL_PORTS[@]} -gt 0 ]] \
+            && JAIL_PORTS=$(IFS=','; echo "${ALL_PORTS[*]}") \
+            || JAIL_PORTS="0:65535"
+    fi
+
+    WHITELIST=$(grep -v '^#\|^$' /etc/fail2ban/ip.whitelist 2>/dev/null | tr '\n' ' ' || true)
+
+    cat > "/etc/fail2ban/jail.d/${JAIL_NAME}.conf" << EOF
+[${JAIL_NAME}]
+enabled   = true
+port      = ${JAIL_PORTS}
+protocol  = udp,tcp
+filter    = ${JAIL_NAME}
+logpath   = ${JAIL_LOGPATH}
+maxretry  = ${JAIL_MAXRETRY}
+findtime  = ${JAIL_FINDTIME}
+bantime   = ${JAIL_BANTIME}
+ignoreip  = 127.0.0.1/8 ::1 ${WHITELIST}
+action    = nftables-allports[name=${JAIL_NAME}]
+EOF
+
+    systemctl enable fail2ban >> "$LOG_FILE" 2>&1 || true
+    systemctl restart fail2ban >> "$LOG_FILE" 2>&1 || warn "Fail2Ban failed to restart"
+
+    sleep 2
+    while IFS= read -r ip; do
+        [[ "$ip" =~ ^#|^$ ]] && continue
+        fail2ban-client set "${JAIL_NAME}" unbanip "$ip" >> "$LOG_FILE" 2>&1 || true
+    done < /etc/fail2ban/ip.whitelist
+    log "Fail2Ban active — jail: ${JAIL_NAME}"
+fi
+
+# ── STEP 3: manage-fw ─────────────────────────────────────────────────────────
+log "Installing manage-fw"
+
+JAIL_NAME_SAVED="$JAIL_NAME"
+ENABLE_F2B_SAVED="$ENABLE_FAIL2BAN"
+
+cat > /usr/local/sbin/manage-fw << MANAGE_FW_EOF
+#!/bin/bash
+# manage-fw — manages IP whitelist in nftables + Fail2Ban
+# Usage: manage-fw {add|remove|list} [IP[/CIDR]]
+
+set -euo pipefail
+
+readonly GREEN='\033[0;32m'
+readonly RED='\033[0;31m'
+readonly YELLOW='\033[1;33m'
+readonly CYAN='\033[0;36m'
+readonly BOLD='\033[1m'
+readonly NC='\033[0m'
+
+WHITELIST="/etc/fail2ban/ip.whitelist"
+NFT_CONF="/etc/nftables.conf"
+JAIL_CONF="/etc/fail2ban/jail.d/${JAIL_NAME_SAVED}.conf"
+JAIL_NAME="${JAIL_NAME_SAVED}"
+FAIL2BAN="${ENABLE_F2B_SAVED}"
+
+log()  { echo -e "\${GREEN}[+]\${NC} \$1"; }
+warn() { echo -e "\${YELLOW}[!]\${NC} \$1"; }
+err()  { echo -e "\${RED}[x]\${NC} \$1" >&2; exit 1; }
+
+[[ \$EUID -eq 0 ]] || err "Must run as root: sudo manage-fw \$*"
+
+validate_ip() {
+    local ip=\$1
+    # Accepts IPv4 with or without CIDR
+    [[ \$ip =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}(/([0-9]|[1-2][0-9]|3[0-2]))?\$ ]] || return 1
+    local base; base=\$(cut -d/ -f1 <<< "\$ip")
+    IFS='.' read -ra A <<< "\$base"
+    for i in "\${A[@]}"; do [[ \$i -le 255 ]] || return 1; done
+    return 0
+}
+
+# Updates elements = { ... } in nftables.conf and reloads the service
+rebuild_nft_whitelist() {
+    local elements
+    elements=\$(grep -v '^[[:space:]]*#\|^[[:space:]]*\$' "\$WHITELIST" 2>/dev/null \
+        | tr '\n' ',' | sed 's/,\$//' | sed 's/,/, /g' || true)
+
+    # Remove existing elements line inside the set whitelist block
+    sed -i '/set whitelist {/,/^    }/{/elements = {/d}' "\$NFT_CONF"
+
+    # Insert elements line after flags interval if there are IPs
+    if [[ -n "\$elements" ]]; then
+        sed -i "/flags interval/a\\        elements = { \${elements} }" "\$NFT_CONF"
+    fi
+
+    nft -f "\$NFT_CONF" 2>/dev/null && log "nftables reloaded" || warn "Failed to reload nftables"
+}
+
+reload_fail2ban() {
+    [[ "\$FAIL2BAN" != true ]] && return 0
+    if [[ -f "\$JAIL_CONF" ]]; then
+        local wl; wl=\$(grep -v '^[[:space:]]*#\|^[[:space:]]*\$' "\$WHITELIST" 2>/dev/null | tr '\n' ' ' || true)
+        sed -i "s|^ignoreip.*|ignoreip  = 127.0.0.1/8 ::1 \${wl}|" "\$JAIL_CONF"
+        fail2ban-client reload &>/dev/null && log "Fail2Ban reloaded" || warn "Fail2Ban failed to reload"
+    fi
+}
+
+cmd_add() {
+    local ip=\$1
+    validate_ip "\$ip" || err "Invalid IP: \$ip  (e.g.: 1.2.3.4 or 10.0.0.0/24)"
+
+    if grep -qxF "\$ip" "\$WHITELIST" 2>/dev/null; then
+        warn "\$ip is already in the whitelist"
+    else
+        echo "\$ip" >> "\$WHITELIST"
+        log "\$ip added"
+    fi
+
+    # Update nftables live + conf
+    nft add element inet filter whitelist { \$ip } 2>/dev/null || true
+    rebuild_nft_whitelist
+
+    # Fail2Ban: unban and update ignoreip
+    reload_fail2ban
+    if [[ "\$FAIL2BAN" == true ]] && command -v fail2ban-client &>/dev/null; then
+        fail2ban-client set "\$JAIL_NAME" unbanip "\$ip" &>/dev/null || true
+    fi
+
+    echo ""
+    echo -e "\${GREEN}✓ \$ip allowed — access to app ports granted\${NC}"
+}
+
+cmd_remove() {
+    local ip=\$1
+    validate_ip "\$ip" || err "Invalid IP: \$ip"
+
+    if grep -qxF "\$ip" "\$WHITELIST" 2>/dev/null; then
+        sed -i "\\|^\${ip}\$|d" "\$WHITELIST"
+        log "\$ip removed"
+    else
+        warn "\$ip is not in the whitelist"
+        return 0
+    fi
+
+    # Update nftables live + conf
+    nft delete element inet filter whitelist { \$ip } 2>/dev/null || true
+    rebuild_nft_whitelist
+
+    reload_fail2ban
+
+    echo ""
+    echo -e "\${GREEN}✓ \$ip removed — access blocked\${NC}"
+}
+
+cmd_list() {
+    echo ""
+    echo -e "\${CYAN}══════════════════════════════════════════\${NC}"
+    echo -e "  \${BOLD}Whitelist — IPs with access granted\${NC}"
+    echo -e "\${CYAN}══════════════════════════════════════════\${NC}"
+
+    if [[ ! -f "\$WHITELIST" ]] || ! grep -qv '^[[:space:]]*#\|^[[:space:]]*\$' "\$WHITELIST" 2>/dev/null; then
+        echo -e "  \${YELLOW}(empty — app ports blocked for everyone)\${NC}"
+    else
+        grep -v '^[[:space:]]*#\|^[[:space:]]*\$' "\$WHITELIST" | while read -r ip; do
+            echo -e "  \${GREEN}●\${NC} \$ip"
+        done
+    fi
+
+    # Confirm what nftables has in memory
+    echo ""
+    echo -e "\${CYAN}  Current nftables set:\${NC}"
+    nft list set inet filter whitelist 2>/dev/null \
+        | grep -E 'elements|^}' \
+        | sed 's/^/    /' \
+        || echo -e "  \${YELLOW}  (set not found — run firewall.sh)\${NC}"
+
+    if [[ "\$FAIL2BAN" == true ]] && command -v fail2ban-client &>/dev/null; then
+        echo ""
+        echo -e "\${CYAN}  Currently banned (jail: \$JAIL_NAME):\${NC}"
+        banned=\$(fail2ban-client status "\$JAIL_NAME" 2>/dev/null \
+            | grep "Banned IP" | cut -d: -f2 | tr ' ' '\n' | grep -v '^\$' || true)
+        if [[ -z "\$banned" ]]; then
+            echo -e "    \${GREEN}(none)\${NC}"
+        else
+            echo "\$banned" | while read -r ip; do
+                echo -e "    \${RED}✗\${NC} \$ip"
+            done
+        fi
+    fi
+    echo ""
+}
+
+CMD="\${1:-}"
+IP="\${2:-}"
+
+case "\$CMD" in
+    add)
+        [[ -n "\$IP" ]] || err "Usage: manage-fw add <IP[/CIDR]>"
+        cmd_add "\$IP"
+        ;;
+    remove|rm)
+        [[ -n "\$IP" ]] || err "Usage: manage-fw remove <IP[/CIDR]>"
+        cmd_remove "\$IP"
+        ;;
+    list|ls)
+        cmd_list
+        ;;
+    *)
+        echo -e "\${BOLD}Usage:\${NC} manage-fw {add|remove|list} [IP]"
+        echo ""
+        echo "  add    <IP>  — allow IP on app ports"
+        echo "  remove <IP>  — block IP"
+        echo "  list         — whitelist + nftables set + banned"
+        echo ""
+        echo "  Supports CIDR: manage-fw add 10.0.0.0/24"
+        exit 1
+        ;;
+esac
+MANAGE_FW_EOF
+
+chmod +x /usr/local/sbin/manage-fw
+log "manage-fw installed at /usr/local/sbin/manage-fw"
+
+# ── Summary ───────────────────────────────────────────────────────────────────
+echo ""
+echo -e "${GREEN}════════════════════════════════════════════════════════${NC}"
+echo -e "  ${BOLD}✓ Firewall configured${NC}"
+echo -e "${GREEN}════════════════════════════════════════════════════════${NC}"
+echo ""
+echo -e "  nftables   : ${GREEN}active${NC}"
+[[ "$ENABLE_FAIL2BAN" == true ]] && echo -e "  Fail2Ban   : ${GREEN}active (jail: ${JAIL_NAME})${NC}"
+echo -e "  manage-fw  : ${GREEN}/usr/local/sbin/manage-fw${NC}"
+echo -e "  Whitelist  : ${CYAN}/etc/fail2ban/ip.whitelist${NC}"
+echo -e "  Log        : ${CYAN}${LOG_FILE}${NC}"
+echo ""
+echo -e "  ${YELLOW}WARNING:${NC} app ports blocked until IPs are added:"
+echo -e "    ${YELLOW}manage-fw add <YOUR_IP>${NC}       → grants access"
+echo -e "    ${YELLOW}manage-fw add 10.0.0.0/24${NC}    → allows CIDR block"
+echo -e "    ${YELLOW}manage-fw remove <IP>${NC}         → blocks"
+echo -e "    ${YELLOW}manage-fw list${NC}                → full status"
+echo ""
+echo -e "  SSH (port ${SSH_PORT}${EXTRA_SSH_PORT:+ and $EXTRA_SSH_PORT}) remains open to everyone."
+echo ""

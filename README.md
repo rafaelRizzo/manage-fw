@@ -1,0 +1,315 @@
+# manage-fw
+
+nftables + Fail2Ban firewall setup with IP whitelist access control.
+
+- **SSH** is always open to everyone — no lockout risk
+- **App ports** restricted to whitelisted IPs only
+- **Docker-safe** — preserves Docker's network tables (no global flush)
+- **Fail2Ban** integration (optional)
+- Supports CIDR ranges (`10.0.0.0/24`)
+- IPv4 only
+
+---
+
+## Two commands, two jobs
+
+| Command | When to use |
+|---|---|
+| `firewall.sh` | Run **once** on the server to install and configure the firewall |
+| `manage-fw` | Run **anytime** to add, remove, or list allowed IPs |
+
+---
+
+## Requirements
+
+- Debian/Ubuntu (uses `apt-get`)
+- `nftables` (installed automatically)
+- `fail2ban` (installed automatically if `--fail2ban` is passed)
+- Must run as root
+
+---
+
+## firewall.sh — Setup
+
+Installs nftables, configures the ruleset, optionally sets up Fail2Ban, and installs `manage-fw`.
+
+```bash
+sudo bash firewall.sh [OPTIONS]
+```
+
+### Network flags
+
+These define which ports exist on the server and who can reach them.
+
+| Flag | Description |
+|---|---|
+| `--ssh PORT` | Your SSH port (default: `22`). Always open to everyone — changing this just tells the firewall which port to keep open. |
+| `--extra-ssh PORT` | A second SSH port to also keep always open (e.g. `21122`). |
+| `--tcp PORTS` | TCP app port(s). Accepts comma-separated or repeated flags. **Whitelist IPs only.** |
+| `--udp PORTS` | UDP app port(s). Same format. **Whitelist IPs only.** |
+| `--tcp-range N-M` | TCP port range (e.g. `8000-9000`). **Whitelist IPs only.** |
+| `--udp-range N-M` | UDP port range (e.g. `10000-20000`). **Whitelist IPs only.** |
+| `--local-tcp PORT` | TCP port accessible from `127.0.0.1` only (e.g. internal APIs). Repeatable. |
+
+### Fail2Ban flags
+
+| Flag | Description |
+|---|---|
+| `--fail2ban` | Enable Fail2Ban installation and configuration |
+| `--jail-name NAME` | Jail name (default: `app`) |
+| `--jail-ports PORTS` | Ports Fail2Ban watches (default: derived from `--tcp`/`--udp`) |
+| `--jail-logpath PATH` | Log file to monitor for failed attempts — **required** with `--fail2ban` |
+| `--jail-filter FILE` | Path to a pre-existing Fail2Ban filter `.conf`. Writes a generic one if omitted. |
+| `--jail-maxretry N` | Failed attempts before ban (default: `3`) |
+| `--jail-findtime N` | Detection window in seconds (default: `300`) |
+| `--jail-bantime N` | Ban duration in seconds (default: `86400` = 24h) |
+
+### Other flags
+
+| Flag | Description |
+|---|---|
+| `--log FILE` | Where to write the setup log (default: `/var/log/sofon-firewall.log`) |
+| `--help` | Show help |
+
+### Examples
+
+```bash
+# Asterisk: PJSIP + RTP + AMI + Fail2Ban
+sudo bash firewall.sh \
+  --tcp 5060 --udp 5060 \
+  --udp-range 10000-20000 \
+  --local-tcp 5038 \
+  --extra-ssh 21122 \
+  --fail2ban \
+  --jail-name asterisk \
+  --jail-ports 5060 \
+  --jail-logpath /var/log/asterisk/messages \
+  --jail-filter /etc/fail2ban/filter.d/asterisk.conf
+
+# Simple web server
+sudo bash firewall.sh --tcp 80,443
+```
+
+---
+
+## Adding more ports later
+
+Every time `firewall.sh` runs it recreates the nftables ruleset from scratch. Running it a second time **replaces** the previous configuration — it does not add to it.
+
+**The IP whitelist is safe:** IPs added via `manage-fw` are stored in `/etc/fail2ban/ip.whitelist` and automatically reloaded on every run.
+
+### Wrong — second run wipes the first
+
+```bash
+# Run 1: opens 5060
+sudo bash firewall.sh --tcp 5060 --udp 5060
+
+# Run 2: opens 80,443 — but 5060 is now GONE
+sudo bash firewall.sh --tcp 80,443
+```
+
+### Correct — pass everything together
+
+```bash
+sudo bash firewall.sh --tcp 5060,80,443 --udp 5060
+```
+
+If you need to change the setup, look at the command you used last time and add the new ports to it. There is no "append" mode — the full desired state must be in a single invocation.
+
+---
+
+## manage-fw — Whitelist management
+
+Installed automatically at `/usr/local/sbin/manage-fw`. Use it after setup to control which IPs can reach the app ports.
+
+```bash
+manage-fw add <IP>          # Grant access to app ports
+manage-fw add 10.0.0.0/24  # Grant access to a CIDR block
+manage-fw remove <IP>       # Revoke access
+manage-fw list              # Show whitelist, nftables set, and banned IPs
+```
+
+> App ports remain blocked for everyone until at least one IP is added.
+
+---
+
+## Access policy
+
+| Chain | Policy |
+|---|---|
+| INPUT | DROP by default |
+| SSH | Open to everyone (prevents lockout) |
+| App ports | Whitelist IPs only |
+| FORWARD | ACCEPT (required for Docker) |
+| OUTPUT | ACCEPT |
+
+**Files managed:**
+
+| Path | Purpose |
+|---|---|
+| `/etc/nftables.conf` | nftables ruleset |
+| `/etc/fail2ban/ip.whitelist` | Persistent IP whitelist |
+| `/etc/fail2ban/jail.d/<name>.conf` | Fail2Ban jail config |
+| `/etc/fail2ban/filter.d/<name>.conf` | Fail2Ban filter |
+| `/usr/local/sbin/manage-fw` | IP whitelist management tool |
+
+---
+
+---
+
+## PT-BR — Documentação em Português
+
+### O que é
+
+Script de configuração de firewall baseado em **nftables + Fail2Ban** com controle de acesso por IP via whitelist.
+
+- **SSH** sempre aberto para todos — sem risco de lockout
+- **Portas do app** restritas apenas a IPs na whitelist
+- **Compatível com Docker** — preserva as tabelas de rede do Docker
+- **Fail2Ban** integrado (opcional)
+- Suporta blocos CIDR (`10.0.0.0/24`)
+- Apenas IPv4
+
+---
+
+### Dois comandos, duas funções
+
+| Comando | Quando usar |
+|---|---|
+| `firewall.sh` | Roda **uma vez** no servidor para instalar e configurar o firewall |
+| `manage-fw` | Roda **a qualquer momento** para adicionar, remover ou listar IPs liberados |
+
+---
+
+### Requisitos
+
+- Debian/Ubuntu (usa `apt-get`)
+- `nftables` (instalado automaticamente)
+- `fail2ban` (instalado automaticamente se `--fail2ban` for passado)
+- Deve ser executado como root
+
+---
+
+### firewall.sh — Instalação
+
+Instala o nftables, configura as regras, opcionalmente configura o Fail2Ban e instala o `manage-fw`.
+
+```bash
+sudo bash firewall.sh [OPÇÕES]
+```
+
+#### Flags de rede
+
+Definem quais portas existem no servidor e quem pode acessá-las.
+
+| Flag | Descrição |
+|---|---|
+| `--ssh PORT` | Sua porta SSH (padrão: `22`). Sempre aberta para todos — mudar isso apenas informa ao firewall qual porta manter aberta. |
+| `--extra-ssh PORT` | Segunda porta SSH que também ficará sempre aberta (ex: `21122`). |
+| `--tcp PORTS` | Porta(s) TCP do app. Aceita separação por vírgula ou flag repetida. **Apenas whitelist.** |
+| `--udp PORTS` | Porta(s) UDP do app. Mesmo formato. **Apenas whitelist.** |
+| `--tcp-range N-M` | Range de portas TCP (ex: `8000-9000`). **Apenas whitelist.** |
+| `--udp-range N-M` | Range de portas UDP (ex: `10000-20000`). **Apenas whitelist.** |
+| `--local-tcp PORT` | Porta TCP acessível apenas de `127.0.0.1` (ex: APIs internas). Pode repetir. |
+
+#### Flags do Fail2Ban
+
+| Flag | Descrição |
+|---|---|
+| `--fail2ban` | Ativa instalação e configuração do Fail2Ban |
+| `--jail-name NAME` | Nome do jail (padrão: `app`) |
+| `--jail-ports PORTS` | Portas monitoradas pelo Fail2Ban (padrão: deriva das `--tcp`/`--udp`) |
+| `--jail-logpath PATH` | Arquivo de log a monitorar por tentativas falhas — **obrigatório** com `--fail2ban` |
+| `--jail-filter FILE` | Caminho para um filter `.conf` pré-existente. Grava um genérico se omitido. |
+| `--jail-maxretry N` | Tentativas antes do ban (padrão: `3`) |
+| `--jail-findtime N` | Janela de detecção em segundos (padrão: `300`) |
+| `--jail-bantime N` | Duração do ban em segundos (padrão: `86400` = 24h) |
+
+#### Outras flags
+
+| Flag | Descrição |
+|---|---|
+| `--log FILE` | Onde gravar o log da instalação (padrão: `/var/log/sofon-firewall.log`) |
+| `--help` | Exibe o help |
+
+#### Exemplos
+
+```bash
+# Asterisk: PJSIP + RTP + AMI + Fail2Ban
+sudo bash firewall.sh \
+  --tcp 5060 --udp 5060 \
+  --udp-range 10000-20000 \
+  --local-tcp 5038 \
+  --extra-ssh 21122 \
+  --fail2ban \
+  --jail-name asterisk \
+  --jail-ports 5060 \
+  --jail-logpath /var/log/asterisk/messages \
+  --jail-filter /etc/fail2ban/filter.d/asterisk.conf
+
+# Servidor web simples
+sudo bash firewall.sh --tcp 80,443
+```
+
+---
+
+### Adicionando mais portas depois
+
+Toda vez que o `firewall.sh` roda, ele recria o ruleset do nftables do zero. Rodar uma segunda vez **substitui** a configuração anterior — não acumula.
+
+**A whitelist de IPs é preservada:** IPs adicionados via `manage-fw` ficam salvos em `/etc/fail2ban/ip.whitelist` e são recarregados automaticamente a cada execução.
+
+#### Errado — o segundo run apaga o primeiro
+
+```bash
+# Run 1: abre 5060
+sudo bash firewall.sh --tcp 5060 --udp 5060
+
+# Run 2: abre 80,443 — mas 5060 sumiu
+sudo bash firewall.sh --tcp 80,443
+```
+
+#### Correto — passe tudo junto
+
+```bash
+sudo bash firewall.sh --tcp 5060,80,443 --udp 5060
+```
+
+Se precisar alterar a configuração, pegue o comando que usou da última vez e adicione as novas portas a ele. Não existe modo "incremental" — o estado completo desejado deve estar em uma única execução.
+
+---
+
+### manage-fw — Gerenciamento da whitelist
+
+Instalado automaticamente em `/usr/local/sbin/manage-fw`. Use após a instalação para controlar quais IPs acessam as portas do app.
+
+```bash
+manage-fw add <IP>          # Libera acesso às portas do app
+manage-fw add 10.0.0.0/24  # Libera um bloco CIDR
+manage-fw remove <IP>       # Remove acesso
+manage-fw list              # Exibe whitelist, set do nftables e IPs banidos
+```
+
+> As portas do app ficam bloqueadas para todos até que pelo menos um IP seja adicionado.
+
+---
+
+### Política de acesso
+
+| Chain | Política |
+|---|---|
+| INPUT | DROP por padrão |
+| SSH | Aberto para todos (evita lockout) |
+| Portas do app | Apenas IPs na whitelist |
+| FORWARD | ACCEPT (necessário para o Docker) |
+| OUTPUT | ACCEPT |
+
+**Arquivos gerenciados:**
+
+| Caminho | Finalidade |
+|---|---|
+| `/etc/nftables.conf` | Regras do nftables |
+| `/etc/fail2ban/ip.whitelist` | Whitelist persistente de IPs |
+| `/etc/fail2ban/jail.d/<name>.conf` | Configuração do jail do Fail2Ban |
+| `/etc/fail2ban/filter.d/<name>.conf` | Filtro do Fail2Ban |
+| `/usr/local/sbin/manage-fw` | Ferramenta de gerenciamento da whitelist |

@@ -169,7 +169,7 @@ if command -v ufw &>/dev/null; then
     log "UFW disabled"
 fi
 
-DEBIAN_FRONTEND=noninteractive apt-get install -y nftables >> "$LOG_FILE" 2>&1 \
+DEBIAN_FRONTEND=noninteractive apt-get install -y nftables conntrack >> "$LOG_FILE" 2>&1 \
     || err "Failed to install nftables"
 
 mkdir -p /etc/fail2ban
@@ -259,7 +259,29 @@ if [[ "$ENABLE_FAIL2BAN" == true ]]; then
     DEBIAN_FRONTEND=noninteractive apt-get install -y fail2ban >> "$LOG_FILE" 2>&1 \
         || warn "Fail2Ban not installed"
 
-    mkdir -p /etc/fail2ban/filter.d /etc/fail2ban/jail.d
+    mkdir -p /etc/fail2ban/filter.d /etc/fail2ban/jail.d /etc/fail2ban/action.d
+
+    # FIX: the stock nftables-allports action only blocks TCP (meta l4proto tcp),
+    # ignoring UDP even with protocol=udp,tcp in the jail. Own action: blocks by
+    # IP with no protocol restriction.
+    cat > "/etc/fail2ban/action.d/nftables-${JAIL_NAME}.conf" << 'EOF'
+[Definition]
+actionstart = nft add table inet f2b-<name>
+              nft add set inet f2b-<name> addr-set-<name> { type ipv4_addr\; }
+              nft add chain inet f2b-<name> f2b-chain { type filter hook input priority filter - 1\; }
+              nft add rule inet f2b-<name> f2b-chain ip saddr @addr-set-<name> drop
+
+actionstop = nft delete table inet f2b-<name>
+
+actioncheck = nft list table inet f2b-<name> >/dev/null 2>&1
+
+actionban = nft add element inet f2b-<name> addr-set-<name> { <ip> }
+
+actionunban = nft delete element inet f2b-<name> addr-set-<name> { <ip> }
+
+[Init]
+name = default
+EOF
 
     if [[ -n "$JAIL_FILTER_FILE" ]]; then
         [[ -f "$JAIL_FILTER_FILE" ]] || err "Filter not found: $JAIL_FILTER_FILE"
@@ -297,7 +319,7 @@ maxretry  = ${JAIL_MAXRETRY}
 findtime  = ${JAIL_FINDTIME}
 bantime   = ${JAIL_BANTIME}
 ignoreip  = 127.0.0.1/8 ::1 ${WHITELIST}
-action    = nftables-allports[name=${JAIL_NAME}]
+action    = nftables-${JAIL_NAME}[name=${JAIL_NAME}]
 EOF
 
     systemctl enable fail2ban >> "$LOG_FILE" 2>&1 || true
@@ -421,6 +443,15 @@ cmd_remove() {
     rebuild_nft_whitelist
 
     reload_fail2ban
+
+    # Without this, already-established UDP connections (conntrack ASSURED) keep
+    # passing through "ct state established,related accept" even after the IP
+    # leaves the whitelist
+    if command -v conntrack &>/dev/null; then
+        conntrack -D -s "\$ip" &>/dev/null || true
+        conntrack -D -d "\$ip" &>/dev/null || true
+        log "Conntrack cleared for \$ip"
+    fi
 
     echo ""
     echo -e "\${GREEN}✓ \$ip removed — access blocked\${NC}"

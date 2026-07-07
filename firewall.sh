@@ -43,6 +43,10 @@ TCP_PORTS=()
 UDP_PORTS=()
 TCP_RANGES=()
 UDP_RANGES=()
+TCP_PUBLIC_PORTS=()
+UDP_PUBLIC_PORTS=()
+TCP_PUBLIC_RANGES=()
+UDP_PUBLIC_RANGES=()
 LOCAL_TCP_PORTS=()
 
 ENABLE_FAIL2BAN=false
@@ -66,12 +70,18 @@ NETWORK
   --tcp PORTS           TCP port(s) — comma-separated or repeated flag
                           e.g.: --tcp 80,443  or  --tcp 80 --tcp 443
                           ACCESS: whitelist IPs only
+  --tcp-public PORTS    TCP port(s) open to everyone (no whitelist)
+                          e.g.: --tcp-public 80,443  (public web server)
   --udp PORTS           UDP port(s) — same format
                           ACCESS: whitelist IPs only
+  --udp-public PORTS    UDP port(s) open to everyone (no whitelist)
+                          e.g.: --udp-public 443  (HTTP/3 QUIC)
   --tcp-range N-M       TCP range (e.g.: --tcp-range 8000-9000)
                           ACCESS: whitelist IPs only
+  --tcp-range-public N-M  TCP range open to everyone
   --udp-range N-M       UDP range (e.g.: --udp-range 10000-20000)
                           ACCESS: whitelist IPs only
+  --udp-range-public N-M  UDP range open to everyone
   --local-tcp PORT      TCP port accessible from 127.0.0.1 only (repeatable)
 
 FAIL2BAN  (requires --fail2ban to enable)
@@ -91,7 +101,8 @@ OTHER
 ACCESS POLICY
   INPUT:   DROP by default
   SSH:     open to everyone (safety — prevents lockout)
-  App:     only IPs added via manage-fw
+  Public:  --tcp-public / --udp-public open to everyone
+  App:     --tcp / --udp only IPs added via manage-fw
   Docker:  tables preserved (add table, no global flush)
   FORWARD: ACCEPT (Docker requires this)
   OUTPUT:  ACCEPT
@@ -134,10 +145,14 @@ while [[ $# -gt 0 ]]; do
         --log)            LOG_FILE="$2";           shift 2 ;;
         --ssh)            SSH_PORT="$2";            shift 2 ;;
         --extra-ssh)      EXTRA_SSH_PORT="$2";      shift 2 ;;
-        --tcp)            append_ports TCP_PORTS "$2"; shift 2 ;;
-        --udp)            append_ports UDP_PORTS "$2"; shift 2 ;;
-        --tcp-range)      TCP_RANGES+=("$2");       shift 2 ;;
-        --udp-range)      UDP_RANGES+=("$2");       shift 2 ;;
+        --tcp)              append_ports TCP_PORTS "$2";        shift 2 ;;
+        --tcp-public)       append_ports TCP_PUBLIC_PORTS "$2"; shift 2 ;;
+        --udp)              append_ports UDP_PORTS "$2";        shift 2 ;;
+        --udp-public)       append_ports UDP_PUBLIC_PORTS "$2"; shift 2 ;;
+        --tcp-range)        TCP_RANGES+=("$2");                 shift 2 ;;
+        --tcp-range-public) TCP_PUBLIC_RANGES+=("$2");          shift 2 ;;
+        --udp-range)        UDP_RANGES+=("$2");                 shift 2 ;;
+        --udp-range-public) UDP_PUBLIC_RANGES+=("$2");          shift 2 ;;
         --local-tcp)      LOCAL_TCP_PORTS+=("$2");  shift 2 ;;
         --fail2ban)       ENABLE_FAIL2BAN=true;     shift ;;
         --jail-name)      JAIL_NAME="$2";            shift 2 ;;
@@ -212,6 +227,19 @@ INITIAL_ELEMENTS=$(grep -v '^[[:space:]]*#\|^[[:space:]]*$' /etc/fail2ban/ip.whi
         echo "        tcp dport ${SSH_PORT} accept"
     fi
     echo ''
+    # Public ports: open to everyone
+    if [[ ${#TCP_PUBLIC_PORTS[@]} -gt 0 ]]; then
+        echo "        tcp dport $(nft_set "${TCP_PUBLIC_PORTS[@]}") accept"
+    fi
+    if [[ ${#UDP_PUBLIC_PORTS[@]} -gt 0 ]]; then
+        echo "        udp dport $(nft_set "${UDP_PUBLIC_PORTS[@]}") accept"
+    fi
+    for r in "${TCP_PUBLIC_RANGES[@]}"; do
+        echo "        tcp dport ${r} accept"
+    done
+    for r in "${UDP_PUBLIC_RANGES[@]}"; do
+        echo "        udp dport ${r} accept"
+    done
     # App ports: whitelist only
     if [[ ${#TCP_PORTS[@]} -gt 0 ]]; then
         echo "        ip saddr @whitelist tcp dport $(nft_set "${TCP_PORTS[@]}") accept"
@@ -537,6 +565,14 @@ echo -e "  nftables   : ${GREEN}active${NC}"
 echo -e "  manage-fw  : ${GREEN}/usr/local/sbin/manage-fw${NC}"
 echo -e "  Whitelist  : ${CYAN}/etc/fail2ban/ip.whitelist${NC}"
 echo -e "  Log        : ${CYAN}${LOG_FILE}${NC}"
+if [[ ${#TCP_PUBLIC_PORTS[@]} -gt 0 || ${#UDP_PUBLIC_PORTS[@]} -gt 0 || ${#TCP_PUBLIC_RANGES[@]} -gt 0 || ${#UDP_PUBLIC_RANGES[@]} -gt 0 ]]; then
+    echo ""
+    echo -e "  ${GREEN}Public ports (open to everyone):${NC}"
+    [[ ${#TCP_PUBLIC_PORTS[@]} -gt 0 ]]   && echo -e "    TCP : ${TCP_PUBLIC_PORTS[*]}"
+    [[ ${#UDP_PUBLIC_PORTS[@]} -gt 0 ]]   && echo -e "    UDP : ${UDP_PUBLIC_PORTS[*]}"
+    [[ ${#TCP_PUBLIC_RANGES[@]} -gt 0 ]]  && echo -e "    TCP ranges : ${TCP_PUBLIC_RANGES[*]}"
+    [[ ${#UDP_PUBLIC_RANGES[@]} -gt 0 ]]  && echo -e "    UDP ranges : ${UDP_PUBLIC_RANGES[*]}"
+fi
 echo ""
 echo -e "  ${YELLOW}WARNING:${NC} app ports blocked until IPs are added:"
 echo -e "    ${YELLOW}manage-fw add <YOUR_IP>${NC}       → grants access"

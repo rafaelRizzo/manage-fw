@@ -4,6 +4,7 @@
 #
 # SECURITY MODEL
 #   - SSH (--ssh): always open to everyone (prevents lockout)
+#   - TCP 80/443: open to everyone by default (--tcp-public adds more)
 #   - App ports (--tcp, --udp, --udp-range, --tcp-range): whitelist IPs only
 #   - --local-tcp: 127.0.0.1 only
 #   - Docker: preserved (add table, no global flush; FORWARD: accept)
@@ -45,7 +46,7 @@ TCP_PORTS=()
 UDP_PORTS=()
 TCP_RANGES=()
 UDP_RANGES=()
-TCP_PUBLIC_PORTS=()
+TCP_PUBLIC_PORTS=(80 443)
 UDP_PUBLIC_PORTS=()
 TCP_PUBLIC_RANGES=()
 UDP_PUBLIC_RANGES=()
@@ -73,7 +74,8 @@ NETWORK
                           e.g.: --tcp 80,443  or  --tcp 80 --tcp 443
                           ACCESS: whitelist IPs only
   --tcp-public PORTS    TCP port(s) open to everyone (no whitelist)
-                          e.g.: --tcp-public 80,443  (public web server)
+                          default: 80, 443 (always added; extra ports append)
+                          e.g.: --tcp-public 8080  (adds 8080 to 80/443)
   --udp PORTS           UDP port(s) — same format
                           ACCESS: whitelist IPs only
   --udp-public PORTS    UDP port(s) open to everyone (no whitelist)
@@ -107,7 +109,7 @@ OTHER
 ACCESS POLICY
   INPUT:   DROP by default
   SSH:     open to everyone (safety — prevents lockout)
-  Public:  --tcp-public / --udp-public open to everyone
+  Public:  TCP 80/443 open by default, plus --tcp-public / --udp-public
   App:     --tcp / --udp only IPs added via manage-fw
   Docker:  tables preserved (add table, no global flush)
   FORWARD: ACCEPT (Docker requires this)

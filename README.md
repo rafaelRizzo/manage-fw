@@ -46,6 +46,7 @@ These define which ports exist on the server and who can reach them.
 | `--ssh PORT` | Your SSH port (default: `22`). Always open to everyone — changing this just tells the firewall which port to keep open. |
 | `--extra-ssh PORT` | A second SSH port to also keep always open (e.g. `21122`). |
 | `--tcp PORTS` | TCP app port(s). Accepts comma-separated or repeated flags. **Whitelist IPs only.** |
+| `--tcp-public PORTS` | TCP port(s) open to everyone, no whitelist. **Defaults to `80, 443`** — always added; extra ports append to the default. |
 | `--udp PORTS` | UDP app port(s). Same format. **Whitelist IPs only.** |
 | `--tcp-range N-M` | TCP port range (e.g. `8000-9000`). **Whitelist IPs only.** |
 | `--udp-range N-M` | UDP port range (e.g. `10000-20000`). **Whitelist IPs only.** |
@@ -208,6 +209,7 @@ Definem quais portas existem no servidor e quem pode acessá-las.
 | `--ssh PORT` | Sua porta SSH (padrão: `22`). Sempre aberta para todos — mudar isso apenas informa ao firewall qual porta manter aberta. |
 | `--extra-ssh PORT` | Segunda porta SSH que também ficará sempre aberta (ex: `21122`). |
 | `--tcp PORTS` | Porta(s) TCP do app. Aceita separação por vírgula ou flag repetida. **Apenas whitelist.** |
+| `--tcp-public PORTS` | Porta(s) TCP aberta(s) para todos, sem whitelist. **Padrão: `80, 443`** — sempre incluídas; portas extras somam ao padrão. |
 | `--udp PORTS` | Porta(s) UDP do app. Mesmo formato. **Apenas whitelist.** |
 | `--tcp-range N-M` | Range de portas TCP (ex: `8000-9000`). **Apenas whitelist.** |
 | `--udp-range N-M` | Range de portas UDP (ex: `10000-20000`). **Apenas whitelist.** |

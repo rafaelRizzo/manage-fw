@@ -446,11 +446,11 @@ validate_ip() {
 }
 
 # Keeps /etc/nftables.conf in sync on disk (for persistence across reboot).
-# Does NOT call `nft -f`: the caller already updates the live kernel set with
-# `nft add/delete element`, so no reload is needed. A full `nft -f` re-applies
+# Does NOT call nft -f: the caller already updates the live kernel set with
+# nft add/delete element, so no reload is needed. A full nft -f re-applies
 # the whole file (flush + recreate table inet filter), which drops Docker's
 # MASQUERADE/NAT rules — see firewall.sh's own STEP 1 comment. Avoiding the
-# reload here means `manage-fw add/remove` never disrupts container networking.
+# reload here means manage-fw add/remove never disrupts container networking.
 rebuild_nft_whitelist() {
     local elements
     elements=\$(grep -v '^[[:space:]]*#\|^[[:space:]]*\$' "\$WHITELIST" 2>/dev/null \

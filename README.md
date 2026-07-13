@@ -68,7 +68,8 @@ These define which ports exist on the server and who can reach them.
 
 | Flag | Description |
 |---|---|
-| `--log FILE` | Where to write the setup log (default: `/var/log/sofon-firewall.log`) |
+| `--log FILE` | Where to write the setup log (default: `/var/log/manage-fw.log`) |
+| `--update` | Reapply using the config saved from the last run, plus any extra flags given. Preserves the whitelist, Fail2Ban bans and existing options — no need to retype the original command. New flags are additive (e.g. `firewall.sh --update --udp-range 30000-31000` adds a range without dropping anything already configured). |
 | `--help` | Show help |
 
 ### Examples
@@ -229,7 +230,8 @@ Definem quais portas existem no servidor e quem pode acessá-las.
 
 | Flag | Descrição |
 |---|---|
-| `--log FILE` | Onde gravar o log da instalação (padrão: `/var/log/sofon-firewall.log`) |
+| `--log FILE` | Onde gravar o log da instalação (padrão: `/var/log/manage-fw.log`) |
+| `--update` | Reaplica usando a config salva na última execução, mais qualquer flag extra passada. Preserva whitelist, bans do Fail2Ban e opções já configuradas — sem precisar redigitar o comando original. Flags novas são aditivas (ex.: `firewall.sh --update --udp-range 30000-31000` adiciona um range sem perder o que já estava configurado). |
 | `--help` | Exibe o help |
 
 #### Exemplos

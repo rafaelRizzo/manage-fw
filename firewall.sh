@@ -36,7 +36,9 @@ readonly BOLD='\033[1m'
 readonly NC='\033[0m'
 
 # ── Defaults ──────────────────────────────────────────────────────────────────
-LOG_FILE="/var/log/sofon-firewall.log"
+CONFIG_DIR="/etc/manage-fw"
+CONFIG_FILE="$CONFIG_DIR/config.args"
+LOG_FILE="/var/log/manage-fw.log"
 SSH_PORT=22
 EXTRA_SSH_PORT=""
 TCP_PORTS=()
@@ -95,7 +97,11 @@ FAIL2BAN  (requires --fail2ban to enable)
   --jail-bantime N      Ban duration in seconds (default: 86400 = 24h)
 
 OTHER
-  --log FILE            Script log file (default: /var/log/sofon-firewall.log)
+  --log FILE            Script log file (default: /var/log/manage-fw.log)
+  --update              Reapply using the saved config (from the last run)
+                          plus any extra flags given — preserves whitelist,
+                          fail2ban bans and existing options automatically.
+                          e.g.: firewall.sh --update --udp-range 30000-31000
   --help                Show this help
 
 ACCESS POLICY
@@ -136,8 +142,35 @@ nft_set() {
     [[ ${#items[@]} -eq 1 ]] && echo "${items[0]}" || (IFS=', '; echo "{ ${items[*]} }")
 }
 
+# ── Update mode: reuse config saved on a previous run ────────────────────────
+UPDATE_MODE=false
+NEW_ARGS=()
+for a in "$@"; do
+    if [[ "$a" == "--update" ]]; then
+        UPDATE_MODE=true
+    else
+        NEW_ARGS+=("$a")
+    fi
+done
+
+if [[ "$UPDATE_MODE" == true ]]; then
+    [[ -f "$CONFIG_FILE" ]] || err "No saved config at $CONFIG_FILE — run firewall.sh once without --update first"
+    EXTRA_ARGS_STR=""
+    [[ ${#NEW_ARGS[@]} -gt 0 ]] && EXTRA_ARGS_STR=$(printf '%q ' "${NEW_ARGS[@]}")
+    eval "set -- $(cat "$CONFIG_FILE") $EXTRA_ARGS_STR"
+    if [[ ${#NEW_ARGS[@]} -gt 0 ]]; then
+        log "Update mode: reusing saved config ($CONFIG_FILE), plus new flags: ${NEW_ARGS[*]}"
+    else
+        log "Update mode: reusing saved config ($CONFIG_FILE)"
+    fi
+else
+    set -- "${NEW_ARGS[@]}"
+fi
+
 # ── Parse args ────────────────────────────────────────────────────────────────
 [[ $# -eq 0 ]] && usage
+
+ARGS_SNAPSHOT=("$@")
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -169,10 +202,17 @@ done
 [[ "$ENABLE_FAIL2BAN" == true && -z "$JAIL_LOGPATH" ]] && \
     err "--jail-logpath is required when --fail2ban is active"
 
+# Persist the effective args so `--update` can replay them later without
+# the caller having to remember the original invocation.
+mkdir -p "$CONFIG_DIR"
+printf '%q ' "${ARGS_SNAPSHOT[@]}" > "$CONFIG_FILE"
+echo >> "$CONFIG_FILE"
+chmod 600 "$CONFIG_FILE"
+
 touch "$LOG_FILE"
 
 echo -e "${CYAN}════════════════════════════════════════════════════════${NC}"
-echo -e "  ${BOLD}SOFON — Firewall Configuration${NC}"
+echo -e "  ${BOLD}manage-fw — Firewall Configuration${NC}"
 echo -e "${CYAN}════════════════════════════════════════════════════════${NC}"
 
 # ── STEP 1: nftables ──────────────────────────────────────────────────────────
@@ -403,7 +443,12 @@ validate_ip() {
     return 0
 }
 
-# Updates elements = { ... } in nftables.conf and reloads the service
+# Keeps /etc/nftables.conf in sync on disk (for persistence across reboot).
+# Does NOT call `nft -f`: the caller already updates the live kernel set with
+# `nft add/delete element`, so no reload is needed. A full `nft -f` re-applies
+# the whole file (flush + recreate table inet filter), which drops Docker's
+# MASQUERADE/NAT rules — see firewall.sh's own STEP 1 comment. Avoiding the
+# reload here means `manage-fw add/remove` never disrupts container networking.
 rebuild_nft_whitelist() {
     local elements
     elements=\$(grep -v '^[[:space:]]*#\|^[[:space:]]*\$' "\$WHITELIST" 2>/dev/null \
@@ -416,8 +461,6 @@ rebuild_nft_whitelist() {
     if [[ -n "\$elements" ]]; then
         sed -i "/flags interval/a\\        elements = { \${elements} }" "\$NFT_CONF"
     fi
-
-    nft -f "\$NFT_CONF" 2>/dev/null && log "nftables reloaded" || warn "Failed to reload nftables"
 }
 
 reload_fail2ban() {

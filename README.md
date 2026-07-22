@@ -71,6 +71,7 @@ These define which ports exist on the server and who can reach them.
 |---|---|
 | `--log FILE` | Where to write the setup log (default: `/var/log/manage-fw.log`) |
 | `--update` | Reapply using the config saved from the last run, plus any extra flags given. Preserves the whitelist, Fail2Ban bans and existing options — no need to retype the original command. New flags are additive (e.g. `firewall.sh --update --udp-range 30000-31000` adds a range without dropping anything already configured). |
+| `--reload` | Reloads the current nftables ruleset only. Does not install packages, rewrite configuration, or change ports. Restarts Docker when active to restore NAT rules. |
 | `--help` | Show help |
 
 ### Examples
@@ -234,6 +235,7 @@ Definem quais portas existem no servidor e quem pode acessá-las.
 |---|---|
 | `--log FILE` | Onde gravar o log da instalação (padrão: `/var/log/manage-fw.log`) |
 | `--update` | Reaplica usando a config salva na última execução, mais qualquer flag extra passada. Preserva whitelist, bans do Fail2Ban e opções já configuradas — sem precisar redigitar o comando original. Flags novas são aditivas (ex.: `firewall.sh --update --udp-range 30000-31000` adiciona um range sem perder o que já estava configurado). |
+| `--reload` | Recarrega apenas o ruleset atual do nftables. Não instala pacotes, não regrava configuração e não altera portas. Reinicia o Docker, quando ativo, para restaurar regras NAT. |
 | `--help` | Exibe o help |
 
 #### Exemplos

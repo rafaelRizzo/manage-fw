@@ -104,6 +104,8 @@ OTHER
                           plus any extra flags given — preserves whitelist,
                           fail2ban bans and existing options automatically.
                           e.g.: firewall.sh --update --udp-range 30000-31000
+  --reload              Reload the current nftables ruleset only. Does not
+                          install packages, rewrite config, or change ports.
   --help                Show this help
 
 ACCESS POLICY
@@ -132,6 +134,27 @@ warn() { echo -e "${YELLOW}[!]${NC} $1" | tee -a "$LOG_FILE"; }
 err()  { echo -e "${RED}[x]${NC} $1" >&2; exit 1; }
 
 [[ $EUID -eq 0 ]] || err "Must run as root: sudo bash $0 $*"
+
+reload_firewall() {
+    [[ -f /etc/nftables.conf ]] || err "Ruleset not found: /etc/nftables.conf"
+
+    touch "$LOG_FILE"
+    log "Reloading nftables ruleset"
+    nft -f /etc/nftables.conf >> "$LOG_FILE" 2>&1 || err "Failed to reload nftables rules"
+
+    # Reloading nftables removes Docker's MASQUERADE rules.
+    if systemctl is-active --quiet docker 2>/dev/null; then
+        warn "Docker detected - restarting to restore NAT rules (MASQUERADE)..."
+        systemctl restart docker >> "$LOG_FILE" 2>&1 || warn "Failed to restart Docker"
+    fi
+
+    log "nftables ruleset reloaded"
+}
+
+if [[ "$#" -eq 1 && "$1" == "--reload" ]]; then
+    reload_firewall
+    exit 0
+fi
 
 append_ports() {
     local -n _arr=$1

@@ -51,6 +51,9 @@ UDP_PUBLIC_PORTS=()
 TCP_PUBLIC_RANGES=()
 UDP_PUBLIC_RANGES=()
 LOCAL_TCP_PORTS=()
+PRIVATE_TCP_PORTS=()
+PRIVATE_UDP_PORTS=()
+readonly PRIVATE_RANGES="10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16"
 
 ENABLE_FAIL2BAN=false
 JAIL_NAME="app"
@@ -87,6 +90,10 @@ NETWORK
                           ACCESS: whitelist IPs only
   --udp-range-public N-M  UDP range open to everyone
   --local-tcp PORT      TCP port accessible from 127.0.0.1 only (repeatable)
+  --private-tcp PORT    TCP port accessible from private/RFC1918 networks only
+                          (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16) — repeatable
+                          e.g.: backend port reachable from LAN/Docker, never internet
+  --private-udp PORT    UDP port, same as --private-tcp (repeatable)
 
 FAIL2BAN  (requires --fail2ban to enable)
   --fail2ban            Install and configure Fail2Ban
@@ -113,6 +120,7 @@ ACCESS POLICY
   SSH:     open to everyone (safety — prevents lockout)
   Public:  TCP 80/443 open by default, plus --tcp-public / --udp-public
   App:     --tcp / --udp only IPs added via manage-fw
+  Private: --private-tcp / --private-udp open to RFC1918 networks only
   Docker:  tables preserved (add table, no global flush)
   FORWARD: ACCEPT (Docker requires this)
   OUTPUT:  ACCEPT
@@ -121,6 +129,7 @@ manage-fw  (installed at /usr/local/sbin/manage-fw)
   manage-fw add <IP>     Allow IP on app ports (nftables + Fail2Ban)
   manage-fw remove <IP>  Remove IP access
   manage-fw list         List allowed IPs + banned
+  manage-fw reload       Reapply nftables + Fail2Ban and restore Docker
 
   Supports CIDR: manage-fw add 10.0.0.0/24
   IPv4 only.
@@ -212,6 +221,8 @@ while [[ $# -gt 0 ]]; do
         --udp-range)        UDP_RANGES+=("$2");                 shift 2 ;;
         --udp-range-public) UDP_PUBLIC_RANGES+=("$2");          shift 2 ;;
         --local-tcp)      LOCAL_TCP_PORTS+=("$2");  shift 2 ;;
+        --private-tcp)    PRIVATE_TCP_PORTS+=("$2"); shift 2 ;;
+        --private-udp)    PRIVATE_UDP_PORTS+=("$2"); shift 2 ;;
         --fail2ban)       ENABLE_FAIL2BAN=true;     shift ;;
         --jail-name)      JAIL_NAME="$2";            shift 2 ;;
         --jail-ports)     JAIL_PORTS="$2";           shift 2 ;;
@@ -322,6 +333,13 @@ INITIAL_ELEMENTS=$(grep -v '^[[:space:]]*#\|^[[:space:]]*$' /etc/fail2ban/ip.whi
     for p in "${LOCAL_TCP_PORTS[@]}"; do
         echo "        ip saddr 127.0.0.1 tcp dport ${p} accept"
     done
+    # Private ports: RFC1918 networks only (LAN/Docker, never internet-facing)
+    for p in "${PRIVATE_TCP_PORTS[@]}"; do
+        echo "        ip saddr { ${PRIVATE_RANGES} } tcp dport ${p} accept"
+    done
+    for p in "${PRIVATE_UDP_PORTS[@]}"; do
+        echo "        ip saddr { ${PRIVATE_RANGES} } udp dport ${p} accept"
+    done
     echo '    }'
     echo ''
     echo '    chain forward {'
@@ -345,6 +363,16 @@ if systemctl is-active --quiet docker 2>/dev/null; then
     log "Docker restarted — MASQUERADE rules restored"
 fi
 
+# `systemctl restart nftables` flushes Docker's dynamically-created NAT rules.
+# Restore Docker automatically after every nftables service restart.
+mkdir -p /etc/systemd/system/nftables.service.d
+cat > /etc/systemd/system/nftables.service.d/docker-restore.conf << 'EOF'
+[Service]
+ExecStartPost=-/usr/bin/systemctl try-restart docker
+EOF
+systemctl daemon-reload >> "$LOG_FILE" 2>&1 || warn "Failed to reload systemd daemon"
+log "nftables Docker restore drop-in configured"
+
 # ── STEP 2: Fail2Ban (optional) ───────────────────────────────────────────────
 if [[ "$ENABLE_FAIL2BAN" == true ]]; then
     log "Configuring Fail2Ban"
@@ -357,11 +385,21 @@ if [[ "$ENABLE_FAIL2BAN" == true ]]; then
     # FIX: the stock nftables-allports action only blocks TCP (meta l4proto tcp),
     # ignoring UDP even with protocol=udp,tcp in the jail. Own action: blocks by
     # IP with no protocol restriction.
-    cat > "/etc/fail2ban/action.d/nftables-${JAIL_NAME}.conf" << 'EOF'
+    if [[ -n "$EXTRA_SSH_PORT" ]]; then
+        SSH_EXEMPT_SET="{ ${SSH_PORT}, ${EXTRA_SSH_PORT} }"
+    else
+        SSH_EXEMPT_SET="${SSH_PORT}"
+    fi
+    # This chain hooks at "filter - 1" — it runs BEFORE the main inet filter
+    # chain, so its drop rule bypasses the "SSH always accept" rule there.
+    # Without this exemption, a ban on this jail (e.g.: your own IP shares a
+    # NAT/VPN with an offending client) blocks SSH too, locking you out.
+    cat > "/etc/fail2ban/action.d/nftables-${JAIL_NAME}.conf" << EOF
 [Definition]
 actionstart = nft add table inet f2b-<name>
               nft add set inet f2b-<name> addr-set-<name> { type ipv4_addr\; }
               nft add chain inet f2b-<name> f2b-chain { type filter hook input priority filter - 1\; }
+              nft insert rule inet f2b-<name> f2b-chain tcp dport ${SSH_EXEMPT_SET} accept
               nft add rule inet f2b-<name> f2b-chain ip saddr @addr-set-<name> drop
 
 actionstop = nft delete table inet f2b-<name>
@@ -553,6 +591,21 @@ cmd_remove() {
     echo -e "\${GREEN}✓ \$ip removed — access blocked\${NC}"
 }
 
+cmd_reload() {
+    [[ -f "\$NFT_CONF" ]] || err "Ruleset not found: \$NFT_CONF"
+
+    nft -f "\$NFT_CONF" &>/dev/null && log "nftables reloaded" || err "Failed to reload nftables"
+    reload_fail2ban
+
+    if systemctl is-active --quiet docker 2>/dev/null; then
+        systemctl try-restart docker &>/dev/null || warn "Failed to restart Docker"
+        log "Docker restored"
+    fi
+
+    echo ""
+    echo -e "\${GREEN}✓ nftables and Fail2Ban reloaded\${NC}"
+}
+
 cmd_list() {
     echo ""
     echo -e "\${CYAN}══════════════════════════════════════════\${NC}"
@@ -606,12 +659,16 @@ case "\$CMD" in
     list|ls)
         cmd_list
         ;;
+    reload)
+        cmd_reload
+        ;;
     *)
-        echo -e "\${BOLD}Usage:\${NC} manage-fw {add|remove|list} [IP]"
+        echo -e "\${BOLD}Usage:\${NC} manage-fw {add|remove|list|reload} [IP]"
         echo ""
         echo "  add    <IP>  — allow IP on app ports"
         echo "  remove <IP>  — block IP"
         echo "  list         — whitelist + nftables set + banned"
+        echo "  reload       — reapply nftables + Fail2Ban"
         echo ""
         echo "  Supports CIDR: manage-fw add 10.0.0.0/24"
         exit 1
@@ -640,6 +697,12 @@ if [[ ${#TCP_PUBLIC_PORTS[@]} -gt 0 || ${#UDP_PUBLIC_PORTS[@]} -gt 0 || ${#TCP_P
     [[ ${#UDP_PUBLIC_PORTS[@]} -gt 0 ]]   && echo -e "    UDP : ${UDP_PUBLIC_PORTS[*]}"
     [[ ${#TCP_PUBLIC_RANGES[@]} -gt 0 ]]  && echo -e "    TCP ranges : ${TCP_PUBLIC_RANGES[*]}"
     [[ ${#UDP_PUBLIC_RANGES[@]} -gt 0 ]]  && echo -e "    UDP ranges : ${UDP_PUBLIC_RANGES[*]}"
+fi
+if [[ ${#PRIVATE_TCP_PORTS[@]} -gt 0 || ${#PRIVATE_UDP_PORTS[@]} -gt 0 ]]; then
+    echo ""
+    echo -e "  ${GREEN}Private ports (RFC1918 networks only):${NC}"
+    [[ ${#PRIVATE_TCP_PORTS[@]} -gt 0 ]]  && echo -e "    TCP : ${PRIVATE_TCP_PORTS[*]}"
+    [[ ${#PRIVATE_UDP_PORTS[@]} -gt 0 ]]  && echo -e "    UDP : ${PRIVATE_UDP_PORTS[*]}"
 fi
 echo ""
 echo -e "  ${YELLOW}WARNING:${NC} app ports blocked until IPs are added:"

@@ -115,6 +115,13 @@ OTHER
                           install packages, rewrite config, or change ports.
   --help                Show this help
 
+BACKUP
+  Every run backs up the previous /etc/nftables.conf to
+  /etc/manage-fw/backups/ before overwriting it, and writes a diff listing
+  any ports/IPs that existed there but aren't covered by this run's flags
+  (they will be removed unless re-added). Check the warnings in the log,
+  or read /etc/manage-fw/backups/diff-<timestamp>.txt.
+
 ACCESS POLICY
   INPUT:   DROP by default
   SSH:     open to everyone (safety — prevents lockout)
@@ -174,6 +181,67 @@ append_ports() {
 nft_set() {
     local items=("$@")
     [[ ${#items[@]} -eq 1 ]] && echo "${items[0]}" || (IFS=', '; echo "{ ${items[*]} }")
+}
+
+# Before overwriting /etc/nftables.conf, back it up and warn about ports/IPs
+# that were in it but aren't covered by the flags of this run — otherwise a
+# manually-added rule (or a config from before this run's flags) silently
+# disappears on the next `flush table inet filter`.
+BACKUP_DIR="/etc/manage-fw/backups"
+backup_and_diff_nftables_conf() {
+    local old_conf="/etc/nftables.conf"
+    [[ -f "$old_conf" ]] || return 0
+
+    mkdir -p "$BACKUP_DIR"
+    local ts backup_file
+    ts=$(date +%Y%m%d-%H%M%S)
+    backup_file="$BACKUP_DIR/nftables.conf.${ts}.bak"
+    cp "$old_conf" "$backup_file"
+    log "Previous nftables.conf backed up to $backup_file"
+
+    local old_ports old_ips
+    old_ports=$(grep -oE 'dport (\{[^}]*\}|[0-9]+(-[0-9]+)?)' "$old_conf" \
+        | grep -oE '[0-9]+(-[0-9]+)?' | sort -un)
+    old_ips=$(grep -oE 'ip saddr (\{[^}]*\}|[0-9]{1,3}(\.[0-9]{1,3}){3}(/[0-9]{1,2})?)' "$old_conf" \
+        | grep -oE '[0-9]{1,3}(\.[0-9]{1,3}){3}(/[0-9]{1,2})?' \
+        | grep -v '^127\.0\.0\.1$' | sort -u || true)
+
+    local new_ports=("$SSH_PORT")
+    [[ -n "$EXTRA_SSH_PORT" ]] && new_ports+=("$EXTRA_SSH_PORT")
+    new_ports+=(
+        "${TCP_PORTS[@]}" "${UDP_PORTS[@]}"
+        "${TCP_PUBLIC_PORTS[@]}" "${UDP_PUBLIC_PORTS[@]}"
+        "${TCP_RANGES[@]}" "${UDP_RANGES[@]}"
+        "${TCP_PUBLIC_RANGES[@]}" "${UDP_PUBLIC_RANGES[@]}"
+        "${LOCAL_TCP_PORTS[@]}" "${PRIVATE_TCP_PORTS[@]}" "${PRIVATE_UDP_PORTS[@]}"
+    )
+
+    local missing=()
+    local p np found
+    for p in $old_ports; do
+        found=false
+        for np in "${new_ports[@]}"; do
+            [[ "$p" == "$np" ]] && { found=true; break; }
+        done
+        [[ "$found" == false ]] && missing+=("$p")
+    done
+
+    {
+        echo "# Snapshot before overwrite — $(date)"
+        echo "# Ports found in the previous nftables.conf but NOT covered by this run's flags:"
+        echo "${missing[*]:-(none)}"
+        echo "# IP/CIDR literals found in the previous nftables.conf (outside @whitelist, 127.0.0.1):"
+        echo "${old_ips:-(none)}"
+    } > "$BACKUP_DIR/diff-${ts}.txt"
+
+    if [[ ${#missing[@]} -gt 0 ]]; then
+        warn "Ports in the OLD nftables.conf not covered by current flags — will be REMOVED: ${missing[*]}"
+        warn "Re-add them with matching --tcp/--udp/--tcp-public/etc flags if still needed."
+    fi
+    if [[ -n "$old_ips" ]]; then
+        warn "IP/CIDR literals found in the OLD nftables.conf (outside whitelist): ${old_ips//$'\n'/, }"
+    fi
+    log "Full diff saved to $BACKUP_DIR/diff-${ts}.txt"
 }
 
 # ── Update mode: reuse config saved on a previous run ────────────────────────
@@ -269,6 +337,8 @@ mkdir -p /etc/fail2ban
 # Read existing whitelist to populate the initial set
 INITIAL_ELEMENTS=$(grep -v '^[[:space:]]*#\|^[[:space:]]*$' /etc/fail2ban/ip.whitelist 2>/dev/null \
     | tr '\n' ',' | sed 's/,$//' | sed 's/,/, /g' || true)
+
+backup_and_diff_nftables_conf
 
 {
     echo '#!/usr/sbin/nft -f'

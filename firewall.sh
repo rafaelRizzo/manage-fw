@@ -111,9 +111,19 @@ OTHER
                           plus any extra flags given — preserves whitelist,
                           fail2ban bans and existing options automatically.
                           e.g.: firewall.sh --update --udp-range 30000-31000
+  --replace             Discard the saved config, using only the flags given
+                          now. Same effect as choosing "replace" below.
   --reload              Reload the current nftables ruleset only. Does not
                           install packages, rewrite config, or change ports.
   --help                Show this help
+
+INTERACTIVE PROMPT
+  If a previous config exists (/etc/manage-fw/config.args) and neither
+  --update nor --replace is given, the script asks:
+    [1] Add     — merge the new flags into the saved config (keeps old ports)
+    [2] Replace — discard the saved config, use only the flags given now
+  Running non-interactively (no TTY) without --update/--replace defaults
+  to Replace, with a warning.
 
 BACKUP
   Every run backs up the previous /etc/nftables.conf to
@@ -246,14 +256,41 @@ backup_and_diff_nftables_conf() {
 
 # ── Update mode: reuse config saved on a previous run ────────────────────────
 UPDATE_MODE=false
+REPLACE_MODE=false
 NEW_ARGS=()
 for a in "$@"; do
-    if [[ "$a" == "--update" ]]; then
-        UPDATE_MODE=true
-    else
-        NEW_ARGS+=("$a")
-    fi
+    case "$a" in
+        --update)  UPDATE_MODE=true ;;
+        --replace) REPLACE_MODE=true ;;
+        *)         NEW_ARGS+=("$a") ;;
+    esac
 done
+
+# --help/-h always short-circuits, even if a saved config exists.
+for a in "${NEW_ARGS[@]}"; do
+    [[ "$a" == "--help" || "$a" == "-h" ]] && usage
+done
+
+# A saved config from a previous run exists and the caller didn't say
+# explicitly whether to merge (--update) or overwrite (--replace) — ask,
+# so a plain re-run never silently drops previously configured ports.
+if [[ -f "$CONFIG_FILE" && "$UPDATE_MODE" == false && "$REPLACE_MODE" == false \
+        && ${#NEW_ARGS[@]} -gt 0 ]]; then
+    if [[ -t 0 ]]; then
+        echo -e "${YELLOW}[!]${NC} Existing config found at $CONFIG_FILE"
+        echo "    [1] Add     — merge new flags into the saved config (keeps old ports)"
+        echo "    [2] Replace — discard the saved config, use only the new flags"
+        read -rp "  Choose [1/2]: " CHOICE
+        case "$CHOICE" in
+            1) UPDATE_MODE=true ;;
+            2) REPLACE_MODE=true ;;
+            *) err "Invalid choice: $CHOICE" ;;
+        esac
+    else
+        warn "Existing config found at $CONFIG_FILE but running non-interactively — defaulting to replace. Use --update to merge or --replace to silence this warning."
+        REPLACE_MODE=true
+    fi
+fi
 
 if [[ "$UPDATE_MODE" == true ]]; then
     [[ -f "$CONFIG_FILE" ]] || err "No saved config at $CONFIG_FILE — run firewall.sh once without --update first"

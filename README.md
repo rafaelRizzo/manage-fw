@@ -70,7 +70,8 @@ These define which ports exist on the server and who can reach them.
 | Flag | Description |
 |---|---|
 | `--log FILE` | Where to write the setup log (default: `/var/log/manage-fw.log`) |
-| `--update` | Reapply using the config saved from the last run, plus any extra flags given. Preserves the whitelist, Fail2Ban bans and existing options — no need to retype the original command. New flags are additive (e.g. `firewall.sh --update --udp-range 30000-31000` adds a range without dropping anything already configured). |
+| `--update` | Reapply using the config saved from the last run, plus any extra flags given (merge — no prompt). Preserves the whitelist, Fail2Ban bans and existing options — no need to retype the original command. New flags are additive (e.g. `firewall.sh --update --udp-range 30000-31000` adds a range without dropping anything already configured). |
+| `--replace` | Discard the saved config and use only the flags given now (overwrite — no prompt). |
 | `--reload` | Reloads the current nftables ruleset only. Does not install packages, rewrite configuration, or change ports. Restarts Docker when active to restore NAT rules. |
 | `--help` | Show help |
 
@@ -97,27 +98,33 @@ sudo bash firewall.sh --tcp 80,443
 
 ## Adding more ports later
 
-Every time `firewall.sh` runs it recreates the nftables ruleset from scratch. Running it a second time **replaces** the previous configuration — it does not add to it.
+Every time `firewall.sh` runs it recreates the nftables ruleset from scratch. If a config from a previous run exists, running it again **asks you** whether to merge (add) or overwrite (replace) — unless you already passed `--update` or `--replace`.
 
-**The IP whitelist is safe:** IPs added via `manage-fw` are stored in `/etc/fail2ban/ip.whitelist` and automatically reloaded on every run.
+**The IP whitelist is safe regardless:** IPs added via `manage-fw` are stored in `/etc/fail2ban/ip.whitelist` and automatically reloaded on every run.
 
-### Wrong — second run wipes the first
+### Interactive (default when a saved config exists)
 
 ```bash
 # Run 1: opens 5060
 sudo bash firewall.sh --tcp 5060 --udp 5060
 
-# Run 2: opens 80,443 — but 5060 is now GONE
+# Run 2: prompts —
+#   [1] Add     -> keeps 5060 and adds 80,443
+#   [2] Replace -> discards 5060, only 80,443 remain
 sudo bash firewall.sh --tcp 80,443
 ```
 
-### Correct — pass everything together
+### Non-interactive (scripts/CI) — be explicit
 
 ```bash
-sudo bash firewall.sh --tcp 5060,80,443 --udp 5060
+# Merge: keeps everything from the last run, adds 80,443
+sudo bash firewall.sh --update --tcp 80,443
+
+# Overwrite: discards the last run entirely, only 80,443 remain
+sudo bash firewall.sh --replace --tcp 80,443
 ```
 
-If you need to change the setup, look at the command you used last time and add the new ports to it. There is no "append" mode — the full desired state must be in a single invocation.
+Without a TTY and without `--update`/`--replace`, the script defaults to **replace** and logs a warning — it never blocks waiting for input.
 
 ---
 
@@ -234,7 +241,8 @@ Definem quais portas existem no servidor e quem pode acessá-las.
 | Flag | Descrição |
 |---|---|
 | `--log FILE` | Onde gravar o log da instalação (padrão: `/var/log/manage-fw.log`) |
-| `--update` | Reaplica usando a config salva na última execução, mais qualquer flag extra passada. Preserva whitelist, bans do Fail2Ban e opções já configuradas — sem precisar redigitar o comando original. Flags novas são aditivas (ex.: `firewall.sh --update --udp-range 30000-31000` adiciona um range sem perder o que já estava configurado). |
+| `--update` | Reaplica usando a config salva na última execução, mais qualquer flag extra passada (mescla — sem perguntar). Preserva whitelist, bans do Fail2Ban e opções já configuradas — sem precisar redigitar o comando original. Flags novas são aditivas (ex.: `firewall.sh --update --udp-range 30000-31000` adiciona um range sem perder o que já estava configurado). |
+| `--replace` | Descarta a config salva e usa apenas as flags passadas agora (sobrescreve — sem perguntar). |
 | `--reload` | Recarrega apenas o ruleset atual do nftables. Não instala pacotes, não regrava configuração e não altera portas. Reinicia o Docker, quando ativo, para restaurar regras NAT. |
 | `--help` | Exibe o help |
 
@@ -261,27 +269,33 @@ sudo bash firewall.sh --tcp 80,443
 
 ### Adicionando mais portas depois
 
-Toda vez que o `firewall.sh` roda, ele recria o ruleset do nftables do zero. Rodar uma segunda vez **substitui** a configuração anterior — não acumula.
+Toda vez que o `firewall.sh` roda, ele recria o ruleset do nftables do zero. Se já existir uma config de uma execução anterior, rodar de novo **pergunta** se você quer mesclar (adicionar) ou sobrescrever (substituir) — a menos que você já tenha passado `--update` ou `--replace`.
 
-**A whitelist de IPs é preservada:** IPs adicionados via `manage-fw` ficam salvos em `/etc/fail2ban/ip.whitelist` e são recarregados automaticamente a cada execução.
+**A whitelist de IPs é preservada de qualquer forma:** IPs adicionados via `manage-fw` ficam salvos em `/etc/fail2ban/ip.whitelist` e são recarregados automaticamente a cada execução.
 
-#### Errado — o segundo run apaga o primeiro
+#### Interativo (padrão quando já existe config salva)
 
 ```bash
 # Run 1: abre 5060
 sudo bash firewall.sh --tcp 5060 --udp 5060
 
-# Run 2: abre 80,443 — mas 5060 sumiu
+# Run 2: pergunta —
+#   [1] Add     -> mantém 5060 e adiciona 80,443
+#   [2] Replace -> descarta 5060, só sobra 80,443
 sudo bash firewall.sh --tcp 80,443
 ```
 
-#### Correto — passe tudo junto
+#### Não-interativo (scripts/CI) — seja explícito
 
 ```bash
-sudo bash firewall.sh --tcp 5060,80,443 --udp 5060
+# Mescla: mantém tudo da última execução e adiciona 80,443
+sudo bash firewall.sh --update --tcp 80,443
+
+# Sobrescreve: descarta a última execução por completo, só sobra 80,443
+sudo bash firewall.sh --replace --tcp 80,443
 ```
 
-Se precisar alterar a configuração, pegue o comando que usou da última vez e adicione as novas portas a ele. Não existe modo "incremental" — o estado completo desejado deve estar em uma única execução.
+Sem TTY e sem `--update`/`--replace`, o script assume **replace** por padrão e grava um aviso no log — nunca fica travado esperando entrada do usuário.
 
 ---
 

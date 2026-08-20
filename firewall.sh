@@ -211,7 +211,7 @@ backup_and_diff_nftables_conf() {
 
     local old_ports old_ips
     old_ports=$(grep -oE 'dport (\{[^}]*\}|[0-9]+(-[0-9]+)?)' "$old_conf" \
-        | grep -oE '[0-9]+(-[0-9]+)?' | sort -un)
+        | grep -oE '[0-9]+(-[0-9]+)?' | sort -un || true)
     old_ips=$(grep -oE 'ip saddr (\{[^}]*\}|[0-9]{1,3}(\.[0-9]{1,3}){3}(/[0-9]{1,2})?)' "$old_conf" \
         | grep -oE '[0-9]{1,3}(\.[0-9]{1,3}){3}(/[0-9]{1,2})?' \
         | grep -v '^127\.0\.0\.1$' | sort -u || true)

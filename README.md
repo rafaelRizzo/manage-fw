@@ -102,6 +102,8 @@ Every time `firewall.sh` runs it recreates the nftables ruleset from scratch. If
 
 **The IP whitelist is safe regardless:** IPs added via `manage-fw` are stored in `/etc/fail2ban/ip.whitelist` and automatically reloaded on every run.
 
+**Fail2Ban's `ignoreip` always mirrors what nftables actually trusts:** every IP in the whitelist (added via `manage-fw add`) is synced into `ignoreip` on **all** active jails (`/etc/fail2ban/jail.d/*.conf`). The private ranges (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) are added too, but only when `--private-tcp`/`--private-udp` actually opened a port to them — if those flags aren't in use, nftables doesn't trust those ranges either, so Fail2Ban shouldn't. This runs whenever `firewall.sh` runs and whenever `manage-fw add/remove` runs, followed by `fail2ban-client reload` (no Docker restart).
+
 ### Interactive (default when a saved config exists)
 
 ```bash
@@ -272,6 +274,8 @@ sudo bash firewall.sh --tcp 80,443
 Toda vez que o `firewall.sh` roda, ele recria o ruleset do nftables do zero. Se já existir uma config de uma execução anterior, rodar de novo **pergunta** se você quer mesclar (adicionar) ou sobrescrever (substituir) — a menos que você já tenha passado `--update` ou `--replace`.
 
 **A whitelist de IPs é preservada de qualquer forma:** IPs adicionados via `manage-fw` ficam salvos em `/etc/fail2ban/ip.whitelist` e são recarregados automaticamente a cada execução.
+
+**O `ignoreip` do Fail2Ban sempre espelha exatamente o que o nftables confia:** todo IP da whitelist (adicionado via `manage-fw add`) é sincronizado no `ignoreip` de **todas** as jails ativas (`/etc/fail2ban/jail.d/*.conf`). As faixas privadas (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) também entram, mas só quando `--private-tcp`/`--private-udp` de fato liberou alguma porta para elas — se essas flags não estão em uso, o nftables também não confia nessas faixas, então o Fail2Ban não deve confiar. Isso roda sempre que o `firewall.sh` roda e sempre que `manage-fw add/remove` é usado, seguido de `fail2ban-client reload` (sem reiniciar o Docker).
 
 #### Interativo (padrão quando já existe config salva)
 

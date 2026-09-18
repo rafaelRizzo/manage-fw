@@ -7,15 +7,17 @@
 #   - TCP 80/443: open to everyone by default (--tcp-public adds more)
 #   - App ports (--tcp, --udp, --udp-range, --tcp-range): whitelist IPs only
 #   - --local-tcp: 127.0.0.1 only
+#   - --private-tcp/--private-udp: RFC1918 only (10.0.0.0/8, 172.16.0.0/12,
+#     192.168.0.0/16), also mirrored into Fail2Ban's ignoreip when used
 #   - Docker: preserved (add table, no global flush; FORWARD: accept)
 #   - Empty whitelist = app ports blocked for everyone until manage-fw add <IP>
 #
-# EXAMPLES
-#   # Asterisk PJSIP + RTP + AMI + Fail2Ban
+# EXAMPLES  (see --help for the full list)
+#   # Asterisk: PJSIP + RTP + AMI reachable from the Docker backend network
 #   sudo bash firewall.sh \
 #     --tcp 5060 --udp 5060 \
 #     --udp-range 10000-20000 \
-#     --local-tcp 5038 \
+#     --private-tcp 5038 \
 #     --extra-ssh 21122 \
 #     --fail2ban \
 #     --jail-name asterisk \
@@ -54,6 +56,7 @@ LOCAL_TCP_PORTS=()
 PRIVATE_TCP_PORTS=()
 PRIVATE_UDP_PORTS=()
 readonly PRIVATE_RANGES="10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16"
+readonly PRIVATE_RANGES_SPACE="10.0.0.0/8 172.16.0.0/12 192.168.0.0/16"
 
 ENABLE_FAIL2BAN=false
 JAIL_NAME="app"
@@ -69,6 +72,33 @@ usage() {
 cat << 'EOF'
 USAGE
   sudo bash firewall.sh [OPTIONS]
+
+EXAMPLES
+  # Asterisk: PJSIP + RTP + AMI reachable from the Docker backend network +
+  # Fail2Ban (172.16.0.0/12 is also protected from ever being banned, since
+  # --private-tcp already made nftables trust it)
+  sudo bash firewall.sh \
+    --tcp 5060 --udp 5060 \
+    --udp-range 10000-20000 \
+    --private-tcp 5038 \
+    --extra-ssh 21122 \
+    --fail2ban \
+    --jail-name asterisk \
+    --jail-ports 5060 \
+    --jail-logpath /var/log/asterisk/messages \
+    --jail-filter /etc/fail2ban/filter.d/asterisk.conf
+
+  # Simple web server, no whitelist needed (80/443 are public by default)
+  sudo bash firewall.sh --tcp 80,443
+
+  # Add a port later without retyping the original command or losing the
+  # whitelist / Fail2Ban bans already in place
+  sudo bash firewall.sh --update --udp-range 30000-31000
+
+  # Grant/revoke access after setup (nftables + Fail2Ban ignoreip together)
+  manage-fw add 203.0.113.50
+  manage-fw add 10.0.0.0/24
+  manage-fw remove 203.0.113.50
 
 NETWORK
   --ssh PORT            SSH port (default: 22) — always public, never blocked
@@ -105,6 +135,15 @@ FAIL2BAN  (requires --fail2ban to enable)
   --jail-findtime N     Detection window in seconds (default: 300)
   --jail-bantime N      Ban duration in seconds (default: 86400 = 24h)
 
+  ignoreip is kept in sync automatically, no manual edits needed:
+    - every IP from `manage-fw add` is mirrored into ignoreip
+    - private ranges (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16) are added
+      too, but ONLY if --private-tcp/--private-udp actually opened a port
+      to them (so Fail2Ban never trusts more than nftables does)
+    - synced on every firewall.sh run AND every manage-fw add/remove,
+      across ALL active jails, then `fail2ban-client reload` (no Docker
+      restart needed)
+
 OTHER
   --log FILE            Script log file (default: /var/log/manage-fw.log)
   --update              Reapply using the saved config (from the last run)
@@ -133,14 +172,16 @@ BACKUP
   or read /etc/manage-fw/backups/diff-<timestamp>.txt.
 
 ACCESS POLICY
-  INPUT:   DROP by default
-  SSH:     open to everyone (safety — prevents lockout)
-  Public:  TCP 80/443 open by default, plus --tcp-public / --udp-public
-  App:     --tcp / --udp only IPs added via manage-fw
-  Private: --private-tcp / --private-udp open to RFC1918 networks only
-  Docker:  tables preserved (add table, no global flush)
-  FORWARD: ACCEPT (Docker requires this)
-  OUTPUT:  ACCEPT
+  INPUT:    DROP by default
+  SSH:      open to everyone (safety — prevents lockout)
+  Public:   TCP 80/443 open by default, plus --tcp-public / --udp-public
+  App:      --tcp / --udp only IPs added via manage-fw
+  Private:  --private-tcp / --private-udp open to RFC1918 networks only
+  Fail2Ban: ignoreip always mirrors the above (whitelist + private ranges
+            actually in use), never bans what nftables already trusts
+  Docker:   tables preserved (add table, no global flush)
+  FORWARD:  ACCEPT (Docker requires this)
+  OUTPUT:   ACCEPT
 
 manage-fw  (installed at /usr/local/sbin/manage-fw)
   manage-fw add <IP>     Allow IP on app ports (nftables + Fail2Ban)
@@ -191,6 +232,38 @@ append_ports() {
 nft_set() {
     local items=("$@")
     [[ ${#items[@]} -eq 1 ]] && echo "${items[0]}" || (IFS=', '; echo "{ ${items[*]} }")
+}
+
+# Any IP/CIDR trusted enough to pass the nftables whitelist (private ranges,
+# only when --private-tcp/--private-udp actually opened them; plus IPs added
+# via manage-fw) must never be banned by Fail2Ban either: otherwise a trusted
+# caller that nftables already lets through still gets treated as an attacker.
+build_ignoreip() {
+    local wl
+    wl=$(grep -v '^[[:space:]]*#\|^[[:space:]]*$' /etc/fail2ban/ip.whitelist 2>/dev/null | tr '\n' ' ' || true)
+    echo "127.0.0.1/8 ::1 ${PRIVATE_IGNOREIP_SPACE} ${wl}" | tr -s ' ' | sed 's/^ *//;s/ *$//'
+}
+
+# Rewrites ignoreip on every jail.d/*.conf (not just the jail this run is
+# touching) so the sync also repairs jails created by earlier runs with a
+# different --jail-name, then reloads once.
+sync_all_jails_ignoreip() {
+    command -v fail2ban-client &>/dev/null || return 0
+    compgen -G "/etc/fail2ban/jail.d/*.conf" > /dev/null || return 0
+
+    local ignoreip f changed=false
+    ignoreip=$(build_ignoreip)
+    for f in /etc/fail2ban/jail.d/*.conf; do
+        grep -q '^ignoreip' "$f" || continue
+        sed -i "s|^ignoreip.*|ignoreip  = ${ignoreip}|" "$f"
+        changed=true
+    done
+
+    if [[ "$changed" == true ]]; then
+        fail2ban-client reload >> "$LOG_FILE" 2>&1 \
+            && log "Fail2Ban ignoreip synced across active jails" \
+            || warn "Fail2Ban failed to reload"
+    fi
 }
 
 # Before overwriting /etc/nftables.conf, back it up and warn about ports/IPs
@@ -342,6 +415,13 @@ done
 
 [[ "$ENABLE_FAIL2BAN" == true && -z "$JAIL_LOGPATH" ]] && \
     err "--jail-logpath is required when --fail2ban is active"
+
+# Fail2Ban's ignoreip must mirror nftables exactly: the private ranges are
+# only actually trusted by nftables when --private-tcp/--private-udp opened
+# them for something, so only whitelist them in Fail2Ban when that's true.
+PRIVATE_IGNOREIP_SPACE=""
+[[ ${#PRIVATE_TCP_PORTS[@]} -gt 0 || ${#PRIVATE_UDP_PORTS[@]} -gt 0 ]] && \
+    PRIVATE_IGNOREIP_SPACE="$PRIVATE_RANGES_SPACE"
 
 # Persist the effective args so `--update` can replay them later without
 # the caller having to remember the original invocation.
@@ -544,8 +624,6 @@ EOF
             || JAIL_PORTS="0:65535"
     fi
 
-    WHITELIST=$(grep -v '^#\|^$' /etc/fail2ban/ip.whitelist 2>/dev/null | tr '\n' ' ' || true)
-
     cat > "/etc/fail2ban/jail.d/${JAIL_NAME}.conf" << EOF
 [${JAIL_NAME}]
 enabled   = true
@@ -556,7 +634,7 @@ logpath   = ${JAIL_LOGPATH}
 maxretry  = ${JAIL_MAXRETRY}
 findtime  = ${JAIL_FINDTIME}
 bantime   = ${JAIL_BANTIME}
-ignoreip  = 127.0.0.1/8 ::1 ${WHITELIST}
+ignoreip  = $(build_ignoreip)
 action    = nftables-${JAIL_NAME}[name=${JAIL_NAME}]
 EOF
 
@@ -568,6 +646,11 @@ EOF
         [[ "$ip" =~ ^#|^$ ]] && continue
         fail2ban-client set "${JAIL_NAME}" unbanip "$ip" >> "$LOG_FILE" 2>&1 || true
     done < /etc/fail2ban/ip.whitelist
+
+    # Fixes up any OTHER jail.d/*.conf left over from a previous run with a
+    # different --jail-name: otherwise only the jail configured just now
+    # gets the private ranges in ignoreip.
+    sync_all_jails_ignoreip
     log "Fail2Ban active — jail: ${JAIL_NAME}"
 fi
 
@@ -635,11 +718,23 @@ rebuild_nft_whitelist() {
 
 reload_fail2ban() {
     [[ "\$FAIL2BAN" != true ]] && return 0
-    if [[ -f "\$JAIL_CONF" ]]; then
-        local wl; wl=\$(grep -v '^[[:space:]]*#\|^[[:space:]]*\$' "\$WHITELIST" 2>/dev/null | tr '\n' ' ' || true)
-        sed -i "s|^ignoreip.*|ignoreip  = 127.0.0.1/8 ::1 \${wl}|" "\$JAIL_CONF"
-        fail2ban-client reload &>/dev/null && log "Fail2Ban reloaded" || warn "Fail2Ban failed to reload"
-    fi
+    command -v fail2ban-client &>/dev/null || return 0
+    compgen -G "/etc/fail2ban/jail.d/*.conf" > /dev/null || return 0
+
+    # Same trusted set the nftables whitelist accepts (private ranges, only
+    # when firewall.sh last saw --private-tcp/--private-udp, + manage-fw
+    # IPs) must never be Fail2Ban-banned. Rewrites ignoreip on EVERY active
+    # jail, not just \$JAIL_NAME: an IP already trusted by nftables can trip
+    # any jail, not only this one.
+    local wl ignoreip f changed=false
+    wl=\$(grep -v '^[[:space:]]*#\|^[[:space:]]*\$' "\$WHITELIST" 2>/dev/null | tr '\n' ' ' || true)
+    ignoreip=\$(echo "127.0.0.1/8 ::1 ${PRIVATE_IGNOREIP_SPACE} \${wl}" | tr -s ' ' | sed 's/^ *//;s/ *\$//')
+    for f in /etc/fail2ban/jail.d/*.conf; do
+        grep -q '^ignoreip' "\$f" || continue
+        sed -i "s|^ignoreip.*|ignoreip  = \${ignoreip}|" "\$f"
+        changed=true
+    done
+    [[ "\$changed" == true ]] && { fail2ban-client reload &>/dev/null && log "Fail2Ban reloaded" || warn "Fail2Ban failed to reload"; }
 }
 
 cmd_add() {
@@ -751,6 +846,26 @@ cmd_list() {
     echo ""
 }
 
+cmd_help() {
+    echo -e "\${BOLD}Usage:\${NC} manage-fw {add|remove|list|reload} [IP[/CIDR]]"
+    echo ""
+    echo "  add    <IP>  allow IP on app ports (nftables + Fail2Ban ignoreip, unbans it)"
+    echo "  remove <IP>  block IP (nftables + Fail2Ban ignoreip, conntrack cleared)"
+    echo "  list         show whitelist + live nftables set + currently banned"
+    echo "  reload       reapply nftables + Fail2Ban, restore Docker NAT"
+    echo ""
+    echo "  Examples:"
+    echo "    manage-fw add 203.0.113.50      allow a single public IP"
+    echo "    manage-fw add 10.0.0.0/24       allow a CIDR block"
+    echo "    manage-fw remove 203.0.113.50   revoke access"
+    echo "    manage-fw list                  see what's allowed/banned right now"
+    echo ""
+    if [[ "\$FAIL2BAN" == true ]]; then
+        echo "  Fail2Ban jail: \$JAIL_NAME (ignoreip auto-synced on every add/remove)"
+    fi
+    echo "  IPv4 only."
+}
+
 CMD="\${1:-}"
 IP="\${2:-}"
 
@@ -769,15 +884,13 @@ case "\$CMD" in
     reload)
         cmd_reload
         ;;
+    help|--help|-h|"")
+        cmd_help
+        ;;
     *)
-        echo -e "\${BOLD}Usage:\${NC} manage-fw {add|remove|list|reload} [IP]"
+        echo -e "\${RED}[x]\${NC} Unknown command: \$CMD" >&2
         echo ""
-        echo "  add    <IP>  — allow IP on app ports"
-        echo "  remove <IP>  — block IP"
-        echo "  list         — whitelist + nftables set + banned"
-        echo "  reload       — reapply nftables + Fail2Ban"
-        echo ""
-        echo "  Supports CIDR: manage-fw add 10.0.0.0/24"
+        cmd_help
         exit 1
         ;;
 esac

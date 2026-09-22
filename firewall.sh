@@ -551,14 +551,26 @@ if systemctl is-active --quiet docker 2>/dev/null; then
 fi
 
 # `systemctl restart nftables` flushes Docker's dynamically-created NAT rules.
-# Restore Docker automatically after every nftables service restart.
+# Restore Docker automatically after every nftables service restart (covers
+# --reload/manage-fw reload at runtime).
+#
+# On BOOT this alone isn't enough: without an explicit ordering, systemd
+# starts nftables.service and docker.service in parallel, so on some boots
+# Docker comes up first, creates its chains, and only then does nftables
+# apply "flush table inet filter" + recreate — leaving Docker's chains torn
+# down and racing the ExecStartPost restart. "Before=docker.service" forces
+# nftables to always finish applying the ruleset before Docker starts, so
+# Docker never has to be "restored" on boot in the first place.
 mkdir -p /etc/systemd/system/nftables.service.d
 cat > /etc/systemd/system/nftables.service.d/docker-restore.conf << 'EOF'
+[Unit]
+Before=docker.service
+
 [Service]
 ExecStartPost=-/usr/bin/systemctl try-restart docker
 EOF
 systemctl daemon-reload >> "$LOG_FILE" 2>&1 || warn "Failed to reload systemd daemon"
-log "nftables Docker restore drop-in configured"
+log "nftables Docker restore drop-in configured (ordered before docker.service)"
 
 # ── STEP 2: Fail2Ban (optional) ───────────────────────────────────────────────
 if [[ "$ENABLE_FAIL2BAN" == true ]]; then

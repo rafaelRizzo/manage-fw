@@ -100,6 +100,14 @@ EXAMPLES
   manage-fw add 10.0.0.0/24
   manage-fw remove 203.0.113.50
 
+  # Open/close ports after setup, no Docker restart, saved in config.args
+  manage-fw port add tcp 5061                  # whitelist IPs only (default)
+  manage-fw port add tcp 8443 --public         # open to everyone
+  manage-fw port add tcp 5038 --private        # RFC1918 networks only
+  manage-fw port add udp 10000-20000           # UDP range, whitelist only
+  manage-fw port remove tcp 5061
+  manage-fw port list
+
 NETWORK
   --ssh PORT            SSH port (default: 22) — always public, never blocked
   --extra-ssh PORT      Second SSH port (e.g.: 21122) — also always public
@@ -152,6 +160,8 @@ OTHER
                           e.g.: firewall.sh --update --udp-range 30000-31000
   --replace             Discard the saved config, using only the flags given
                           now. Same effect as choosing "replace" below.
+  --no-docker-restart   With --update: apply nftables but do NOT restart Docker
+                          (used by `manage-fw port add/remove`). Not saved.
   --reload              Reload the current nftables ruleset only. Does not
                           install packages, rewrite config, or change ports.
   --help                Show this help
@@ -187,6 +197,9 @@ manage-fw  (installed at /usr/local/sbin/manage-fw)
   manage-fw add <IP>     Allow IP on app ports (nftables + Fail2Ban)
   manage-fw remove <IP>  Remove IP access
   manage-fw list         List allowed IPs + banned
+  manage-fw port add <tcp|udp> <PORT|N-M> [--public|--private|--local]
+  manage-fw port remove <tcp|udp> <PORT|N-M>
+  manage-fw port list    Ports saved in config.args
   manage-fw reload       Reapply nftables + Fail2Ban and restore Docker
 
   Supports CIDR: manage-fw add 10.0.0.0/24
@@ -330,11 +343,13 @@ backup_and_diff_nftables_conf() {
 # ── Update mode: reuse config saved on a previous run ────────────────────────
 UPDATE_MODE=false
 REPLACE_MODE=false
+NO_DOCKER_RESTART=false
 NEW_ARGS=()
 for a in "$@"; do
     case "$a" in
         --update)  UPDATE_MODE=true ;;
         --replace) REPLACE_MODE=true ;;
+        --no-docker-restart) NO_DOCKER_RESTART=true ;;
         *)         NEW_ARGS+=("$a") ;;
     esac
 done
@@ -544,7 +559,9 @@ systemctl enable nftables >> "$LOG_FILE" 2>&1 || true
 log "nftables configured — app ports restricted to whitelist"
 
 # Docker loses MASQUERADE rules when nftables is reloaded
-if systemctl is-active --quiet docker 2>/dev/null; then
+if [[ "$NO_DOCKER_RESTART" == true ]]; then
+    log "Docker restart skipped (--no-docker-restart)"
+elif systemctl is-active --quiet docker 2>/dev/null; then
     warn "Docker detected — restarting to restore NAT rules (MASQUERADE)..."
     systemctl restart docker >> "$LOG_FILE" 2>&1 || warn "Failed to restart Docker"
     log "Docker restarted — MASQUERADE rules restored"
@@ -669,6 +686,15 @@ fi
 # ── STEP 3: manage-fw ─────────────────────────────────────────────────────────
 log "Installing manage-fw"
 
+# manage-fw port add/remove re-run this script; keep a stable copy (the repo
+# clone used for the first install may not exist later).
+FW_LIB_DIR="/usr/local/lib/manage-fw"
+if [[ -f "${BASH_SOURCE[0]}" ]]; then
+    mkdir -p "$FW_LIB_DIR"
+    [[ "$(readlink -f "${BASH_SOURCE[0]}")" == "$FW_LIB_DIR/firewall.sh" ]] \
+        || install -m 755 "${BASH_SOURCE[0]}" "$FW_LIB_DIR/firewall.sh"
+fi
+
 JAIL_NAME_SAVED="$JAIL_NAME"
 ENABLE_F2B_SAVED="$ENABLE_FAIL2BAN"
 
@@ -728,25 +754,33 @@ rebuild_nft_whitelist() {
     fi
 }
 
+# Persists ignoreip on every jail.d/*.conf (survives restart). With "add|del IP"
+# also applies it at runtime via addignoreip/delignoreip: no reload, bans kept.
+# Without args (or if runtime fails) falls back to a full reload.
 reload_fail2ban() {
+    local action="\${1:-}" target="\${2:-}"
     [[ "\$FAIL2BAN" != true ]] && return 0
     command -v fail2ban-client &>/dev/null || return 0
     compgen -G "/etc/fail2ban/jail.d/*.conf" > /dev/null || return 0
 
-    # Same trusted set the nftables whitelist accepts (private ranges, only
-    # when firewall.sh last saw --private-tcp/--private-udp, + manage-fw
-    # IPs) must never be Fail2Ban-banned. Rewrites ignoreip on EVERY active
-    # jail, not just \$JAIL_NAME: an IP already trusted by nftables can trip
-    # any jail, not only this one.
-    local wl ignoreip f changed=false
+    local wl ignoreip f jail changed=false need_reload=false
     wl=\$(grep -v '^[[:space:]]*#\|^[[:space:]]*\$' "\$WHITELIST" 2>/dev/null | tr '\n' ' ' || true)
     ignoreip=\$(echo "127.0.0.1/8 ::1 ${PRIVATE_IGNOREIP_SPACE} \${wl}" | tr -s ' ' | sed 's/^ *//;s/ *\$//')
     for f in /etc/fail2ban/jail.d/*.conf; do
         grep -q '^ignoreip' "\$f" || continue
         sed -i "s|^ignoreip.*|ignoreip  = \${ignoreip}|" "\$f"
         changed=true
+        if [[ -n "\$action" ]]; then
+            jail=\$(sed -n 's/^\[\(.*\)\]\$/\1/p' "\$f" | head -1)
+            fail2ban-client set "\$jail" "\${action}ignoreip" "\$target" &>/dev/null || need_reload=true
+        fi
     done
-    [[ "\$changed" == true ]] && { fail2ban-client reload &>/dev/null && log "Fail2Ban reloaded" || warn "Fail2Ban failed to reload"; }
+    [[ "\$changed" == true ]] || return 0
+    if [[ -z "\$action" || "\$need_reload" == true ]]; then
+        fail2ban-client reload &>/dev/null && log "Fail2Ban reloaded" || warn "Fail2Ban failed to reload"
+    else
+        log "Fail2Ban ignoreip updated live (no reload)"
+    fi
 }
 
 cmd_add() {
@@ -765,7 +799,7 @@ cmd_add() {
     rebuild_nft_whitelist
 
     # Fail2Ban: unban and update ignoreip
-    reload_fail2ban
+    reload_fail2ban add "\$ip"
     if [[ "\$FAIL2BAN" == true ]] && command -v fail2ban-client &>/dev/null; then
         fail2ban-client set "\$JAIL_NAME" unbanip "\$ip" &>/dev/null || true
     fi
@@ -790,7 +824,7 @@ cmd_remove() {
     nft delete element inet filter whitelist { \$ip } 2>/dev/null || true
     rebuild_nft_whitelist
 
-    reload_fail2ban
+    reload_fail2ban del "\$ip"
 
     # Without this, already-established UDP connections (conntrack ASSURED) keep
     # passing through "ct state established,related accept" even after the IP
@@ -858,40 +892,244 @@ cmd_list() {
     echo ""
 }
 
-cmd_help() {
-    echo -e "\${BOLD}Usage:\${NC} manage-fw {add|remove|list|reload} [IP[/CIDR]]"
-    echo ""
-    echo "  add    <IP>  allow IP on app ports (nftables + Fail2Ban ignoreip, unbans it)"
-    echo "  remove <IP>  block IP (nftables + Fail2Ban ignoreip, conntrack cleared)"
-    echo "  list         show whitelist + live nftables set + currently banned"
-    echo "  reload       reapply nftables + Fail2Ban, restore Docker NAT"
-    echo ""
-    echo "  Examples:"
-    echo "    manage-fw add 203.0.113.50      allow a single public IP"
-    echo "    manage-fw add 10.0.0.0/24       allow a CIDR block"
-    echo "    manage-fw remove 203.0.113.50   revoke access"
-    echo "    manage-fw list                  see what's allowed/banned right now"
-    echo ""
-    if [[ "\$FAIL2BAN" == true ]]; then
-        echo "  Fail2Ban jail: \$JAIL_NAME (ignoreip auto-synced on every add/remove)"
-    fi
-    echo "  IPv4 only."
+MANAGE_FW_EOF
+
+# Second part is a quoted heredoc: no escaping needed, nothing expands at install time.
+cat >> /usr/local/sbin/manage-fw << 'MANAGE_FW_PORTS_EOF'
+
+# ── Ports (persisted in config.args, applied without restarting Docker) ──────
+CONFIG_FILE="/etc/manage-fw/config.args"
+FW_SCRIPT="/usr/local/lib/manage-fw/firewall.sh"
+PORT_FLAGS_RE='^--(tcp|udp|tcp-public|udp-public|tcp-range|udp-range|tcp-range-public|udp-range-public|local-tcp|private-tcp|private-udp)$'
+
+# flag -> "proto access"
+flag_info() {
+    case "$1" in
+        --tcp|--tcp-range)                 echo "tcp whitelist" ;;
+        --udp|--udp-range)                 echo "udp whitelist" ;;
+        --tcp-public|--tcp-range-public)   echo "tcp public" ;;
+        --udp-public|--udp-range-public)   echo "udp public" ;;
+        --private-tcp)                     echo "tcp private" ;;
+        --private-udp)                     echo "udp private" ;;
+        --local-tcp)                       echo "tcp local" ;;
+    esac
 }
 
-CMD="\${1:-}"
-IP="\${2:-}"
+# proto scope kind(port|range) -> firewall.sh flag
+port_flag() {
+    case "$3:$2" in
+        port:whitelist)  echo "--$1" ;;
+        port:public)     echo "--$1-public" ;;
+        port:private)    echo "--private-$1" ;;
+        port:local)      [[ $1 == tcp ]] && echo "--local-tcp" || return 1 ;;
+        range:whitelist) echo "--$1-range" ;;
+        range:public)    echo "--$1-range-public" ;;
+        *) return 1 ;;
+    esac
+}
 
-case "\$CMD" in
+validate_port() {
+    local v=$1 a b
+    if [[ $v =~ ^([0-9]{1,5})-([0-9]{1,5})$ ]]; then
+        a=${BASH_REMATCH[1]}; b=${BASH_REMATCH[2]}
+        (( a >= 1 && b <= 65535 && a < b ))
+    elif [[ $v =~ ^[0-9]{1,5}$ ]]; then
+        (( v >= 1 && v <= 65535 ))
+    else
+        return 1
+    fi
+}
+
+load_cfg() {
+    [[ -f "$CONFIG_FILE" ]] || err "No saved config at $CONFIG_FILE: run firewall.sh once first"
+    CFG=()
+    eval "CFG=( $(cat "$CONFIG_FILE") )"
+}
+
+# Apply: re-run firewall.sh with the saved config, keeping Docker untouched
+apply_ports() {
+    [[ -x "$FW_SCRIPT" ]] || err "$FW_SCRIPT not found: re-run firewall.sh once to install it"
+    "$FW_SCRIPT" --update --no-docker-restart "$@"
+}
+
+# Prints "flag<TAB>value" for every port entry saved in config.args (commas split)
+port_entries() {
+    local i=0 a v p
+    while (( i < ${#CFG[@]} )); do
+        a=${CFG[i]}
+        if [[ $a =~ $PORT_FLAGS_RE ]]; then
+            v=${CFG[i+1]:-}; i=$((i+2))
+            IFS=',' read -ra _p <<< "$v"
+            for p in "${_p[@]}"; do printf '%s\t%s\n' "$a" "$p"; done
+        else
+            [[ $a == --fail2ban ]] && i=$((i+1)) || i=$((i+2))
+        fi
+    done
+}
+
+cmd_port_list() {
+    load_cfg
+    echo ""
+    echo -e "${CYAN}══════════════════════════════════════════${NC}"
+    echo -e "  ${BOLD}Ports (saved in $CONFIG_FILE)${NC}"
+    echo -e "${CYAN}══════════════════════════════════════════${NC}"
+    printf "  ${BOLD}%-6s %-14s %s${NC}\n" PROTO PORT ACCESS
+    local flag port info proto access found=false
+    while IFS=$'\t' read -r flag port; do
+        info=$(flag_info "$flag"); proto=${info% *}; access=${info#* }
+        printf "  %-6s %-14s %s\n" "$proto" "$port" "$access"
+        found=true
+    done < <(port_entries)
+    [[ $found == true ]] || echo -e "  ${YELLOW}(none)${NC}"
+    echo ""
+    echo "  tcp 80,443 are always public (default). SSH is always open."
+    echo ""
+}
+
+cmd_port_add() {
+    local proto=${1:-} port=${2:-} scope=whitelist kind=port flag a
+    [[ $proto == tcp || $proto == udp ]] || err "Usage: manage-fw port add <tcp|udp> <PORT|N-M> [--public|--private|--local]"
+    validate_port "$port" || err "Invalid port or range: '$port' (1-65535, or N-M)"
+    shift 2 || true
+    for a in "$@"; do
+        case "$a" in
+            --public)  scope=public ;;
+            --private) scope=private ;;
+            --local)   scope=local ;;
+            *) err "Unknown option: $a (use --public, --private or --local)" ;;
+        esac
+    done
+    [[ $port == *-* ]] && kind=range
+    flag=$(port_flag "$proto" "$scope" "$kind") \
+        || err "$scope is not supported for $proto ${kind}s (local is tcp only; ranges: whitelist or public)"
+
+    load_cfg
+    if port_entries | grep -qxF -- "$flag"$'\t'"$port"; then
+        warn "$proto/$port ($scope) is already configured"
+        return 0
+    fi
+
+    log "Adding $proto/$port ($scope), Docker will NOT be restarted"
+    apply_ports "$flag" "$port" || err "Failed to apply: config.args was updated only if firewall.sh got past parsing; check /var/log/manage-fw.log"
+
+    echo ""
+    echo -e "${GREEN}✓ $proto/$port opened ($scope)${NC}"
+    [[ $scope == whitelist ]] && echo -e "  ${YELLOW}Only whitelisted IPs reach it:${NC} manage-fw add <IP>"
+    return 0
+}
+
+cmd_port_remove() {
+    local proto=${1:-} port=${2:-}
+    [[ $proto == tcp || $proto == udp ]] || err "Usage: manage-fw port remove <tcp|udp> <PORT|N-M>"
+    validate_port "$port" || err "Invalid port or range: '$port'"
+
+    load_cfg
+    local out=() i=0 a v p info removed=false keep=()
+    while (( i < ${#CFG[@]} )); do
+        a=${CFG[i]}
+        if [[ $a =~ $PORT_FLAGS_RE ]]; then
+            v=${CFG[i+1]:-}; i=$((i+2))
+            info=$(flag_info "$a")
+            if [[ ${info%% *} != "$proto" ]]; then out+=("$a" "$v"); continue; fi
+            keep=()
+            IFS=',' read -ra _p <<< "$v"
+            for p in "${_p[@]}"; do
+                [[ $p == "$port" ]] && removed=true || keep+=("$p")
+            done
+            (( ${#keep[@]} )) && out+=("$a" "$(IFS=','; echo "${keep[*]}")")
+        elif [[ $a == --fail2ban ]]; then
+            out+=("$a"); i=$((i+1))
+        else
+            out+=("$a" "${CFG[i+1]:-}"); i=$((i+2))
+        fi
+    done
+
+    [[ $removed == true ]] || err "$proto/$port not found in $CONFIG_FILE (see: manage-fw port list)"
+    (( ${#out[@]} )) || err "Refusing to leave an empty config"
+    [[ $proto == tcp && ( $port == 80 || $port == 443 ) ]] \
+        && warn "tcp $port is public by default: firewall.sh re-adds it on every run"
+
+    cp "$CONFIG_FILE" "$CONFIG_FILE.bak"
+    printf '%q ' "${out[@]}" > "$CONFIG_FILE"; echo >> "$CONFIG_FILE"
+    chmod 600 "$CONFIG_FILE"
+
+    log "Removing $proto/$port, Docker will NOT be restarted"
+    if ! apply_ports; then
+        mv "$CONFIG_FILE.bak" "$CONFIG_FILE"
+        err "Failed to apply: previous config restored"
+    fi
+    rm -f "$CONFIG_FILE.bak"
+
+    echo ""
+    echo -e "${GREEN}✓ $proto/$port closed${NC}"
+}
+
+cmd_port() {
+    local sub=${1:-}
+    shift || true
+    case "$sub" in
+        add)         cmd_port_add "$@" ;;
+        remove|rm)   cmd_port_remove "$@" ;;
+        list|ls|"")  cmd_port_list ;;
+        *) err "Unknown port command: $sub (add|remove|list)" ;;
+    esac
+}
+
+cmd_help() {
+    echo -e "${BOLD}Usage:${NC} manage-fw <command> [args]"
+    echo ""
+    echo -e "${BOLD}IPs${NC} (whitelist for app ports)"
+    echo "  add    <IP>   allow IP (nftables + Fail2Ban ignoreip, unbans it)"
+    echo "  remove <IP>   block IP (nftables + Fail2Ban ignoreip, conntrack cleared)"
+    echo "  list          whitelist + live nftables set + currently banned"
+    echo ""
+    echo -e "${BOLD}Ports${NC} (saved in config.args, survive firewall.sh --update, Docker NOT restarted)"
+    echo "  port add <tcp|udp> <PORT|N-M> [--public|--private|--local]"
+    echo "  port remove <tcp|udp> <PORT|N-M>"
+    echo "  port list"
+    echo ""
+    echo -e "${BOLD}Other${NC}"
+    echo "  reload        reapply nftables + Fail2Ban, restore Docker NAT"
+    echo ""
+    echo "Examples:"
+    echo "  manage-fw add 203.0.113.50                  allow a single public IP"
+    echo "  manage-fw add 10.0.0.0/24                   allow a CIDR block"
+    echo "  manage-fw remove 203.0.113.50               revoke access"
+    echo "  manage-fw list                              what is allowed/banned now"
+    echo ""
+    echo "  manage-fw port add tcp 5061                 whitelist IPs only (default)"
+    echo "  manage-fw port add tcp 8443 --public        open to everyone"
+    echo "  manage-fw port add tcp 5038 --private       RFC1918 networks only (LAN/Docker)"
+    echo "  manage-fw port add tcp 9000 --local         127.0.0.1 only (tcp)"
+    echo "  manage-fw port add udp 10000-20000          UDP range, whitelist IPs only"
+    echo "  manage-fw port add udp 30000-31000 --public UDP range open to everyone"
+    echo "  manage-fw port remove tcp 5061              close it everywhere"
+    echo "  manage-fw port list                         show configured ports"
+    echo ""
+    if [[ "$FAIL2BAN" == true ]]; then
+        echo "Fail2Ban jail: $JAIL_NAME (ignoreip synced live on add/remove, no reload)"
+    fi
+    echo "IPv4 only."
+}
+
+CMD="${1:-}"
+IP="${2:-}"
+
+case "$CMD" in
     add)
-        [[ -n "\$IP" ]] || err "Usage: manage-fw add <IP[/CIDR]>"
-        cmd_add "\$IP"
+        [[ -n "$IP" ]] || err "Usage: manage-fw add <IP[/CIDR]>"
+        cmd_add "$IP"
         ;;
     remove|rm)
-        [[ -n "\$IP" ]] || err "Usage: manage-fw remove <IP[/CIDR]>"
-        cmd_remove "\$IP"
+        [[ -n "$IP" ]] || err "Usage: manage-fw remove <IP[/CIDR]>"
+        cmd_remove "$IP"
         ;;
     list|ls)
         cmd_list
+        ;;
+    port|ports)
+        shift
+        cmd_port "$@"
         ;;
     reload)
         cmd_reload
@@ -900,13 +1138,13 @@ case "\$CMD" in
         cmd_help
         ;;
     *)
-        echo -e "\${RED}[x]\${NC} Unknown command: \$CMD" >&2
+        echo -e "${RED}[x]${NC} Unknown command: $CMD" >&2
         echo ""
         cmd_help
         exit 1
         ;;
 esac
-MANAGE_FW_EOF
+MANAGE_FW_PORTS_EOF
 
 chmod +x /usr/local/sbin/manage-fw
 log "manage-fw installed at /usr/local/sbin/manage-fw"

@@ -139,9 +139,19 @@ manage-fw add <IP>          # Grant access to app ports
 manage-fw add 10.0.0.0/24  # Grant access to a CIDR block
 manage-fw remove <IP>       # Revoke access
 manage-fw list              # Show whitelist, nftables set, and banned IPs
+
+manage-fw port add tcp 5061            # Open a port (whitelist IPs only, default)
+manage-fw port add tcp 8443 --public   # Open to everyone
+manage-fw port add tcp 5038 --private  # RFC1918 networks only (LAN/Docker)
+manage-fw port add tcp 9000 --local    # 127.0.0.1 only (tcp)
+manage-fw port add udp 10000-20000     # Range, whitelist IPs only
+manage-fw port remove tcp 5061         # Close it
+manage-fw port list                    # Show configured ports
 ```
 
 > App ports remain blocked for everyone until at least one IP is added.
+
+`manage-fw port add/remove` saves the change in `/etc/manage-fw/config.args` (so a later `firewall.sh --update` keeps it), regenerates `/etc/nftables.conf` and applies it **without restarting Docker** (`firewall.sh --update --no-docker-restart`). `manage-fw add/remove` now updates Fail2Ban's `ignoreip` live (`addignoreip`/`delignoreip`), so existing bans are kept.
 
 ---
 
